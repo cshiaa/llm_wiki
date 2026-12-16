@@ -733,7 +733,7 @@
         "instanceUrl": "URL экземпляра",
         "ollamaHint": "Использует официальный API веб-поиска Ollama (`https://ollama.com/api/web_search`). Требуется API-ключ Ollama.",
         "bochaHint": "Использует официальный API веб-поиска Bocha. Создавайте и управляйте API-ключами на open.bocha.cn.",
-        "deepseekHint": "Использует API DeepSeek Search (`POST /v1/tools/search`). Создайте API-ключ на platform.deepseek.com.",
+        "deepseekHint": "Использует API DeepSeek Search (`POST /v1/tools/search`). При глубоком исследовании тот же ключ вызывает API Fetch (`POST /v1/tools/fetch`) для чтения полного текста страниц. Создайте API-ключ на platform.deepseek.com.",
         "doubaoHint": "Использует API Volcengine Doubao Search. Поддерживаются обе версии — Custom (`/search_api/web_search`) и Global (`/search_api/global_search`); версия определяется по Base URL.",
         "optionalBaseUrl": "Базовый URL (необязательно)",
         "optionalBaseUrlHint": "Оставьте пустым для официального эндпоинта. Можно вставить полный эндпоинт (например, `/v1/tools/search`): путь нормализуется и не дублируется.",

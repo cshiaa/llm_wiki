@@ -2145,6 +2145,131 @@ fn parse_deepseek_results(value: Value) -> Vec<WebSearchItem> {
         .collect()
 }
 
+/// Maximum response body accepted from the DeepSeek Fetch API (8 MiB).
+const MAX_DEEPSEEK_FETCH_BYTES: usize = 8 * 1024 * 1024;
+const DEEPSEEK_FETCH_URL_MAX_CHARS: usize = 8192;
+/// Endpoint suffixes users may paste as a Fetch Base URL, longest first.
+const DEEPSEEK_FETCH_ENDPOINT_SUFFIXES: &[&str] = &[
+    "/v1/tools/fetch",
+    "/v1/tools/search",
+    "/tools/fetch",
+    "/tools/search",
+    "/v1",
+];
+
+/// Markdown page returned by the DeepSeek Fetch API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchResult {
+    pub title: String,
+    pub content: String,
+}
+
+/// Build the Fetch endpoint on the same host as Search, so a custom gateway
+/// base URL configured for DeepSeek Search also routes Fetch correctly.
+fn deepseek_fetch_endpoint(base: &str) -> String {
+    let (path, tail) = split_url_tail(base.trim());
+    let (root, _) =
+        strip_known_endpoint(path.trim_end_matches('/'), DEEPSEEK_FETCH_ENDPOINT_SUFFIXES);
+    let root = root.trim_end_matches('/');
+    format!("{root}/v1/tools/fetch{tail}")
+}
+
+fn valid_fetch_page_url(value: &str) -> bool {
+    if value.is_empty() || value.chars().count() > DEEPSEEK_FETCH_URL_MAX_CHARS {
+        return false;
+    }
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+/// Read a web page as Markdown using the DeepSeek Fetch API. Desktop deep
+/// research only: deliberately not registered as an Agent/MCP tool.
+/// Credentials never enter URLs, response excerpts, or diagnostics.
+pub async fn run_web_fetch(url: &str, config: WebSearchConfig) -> Result<FetchResult, String> {
+    let config = config.resolved();
+    if !config.provider.trim().eq_ignore_ascii_case("deepseek") {
+        return Err("Web Fetch currently requires the DeepSeek Web Search provider.".to_string());
+    }
+    if !valid_fetch_page_url(url) {
+        return Err(
+            "DeepSeek Fetch requires an HTTP(S) URL with a host, no embedded credentials, and at most 8192 characters."
+                .to_string(),
+        );
+    }
+    let key = required_api_key(&config, "DeepSeek")?;
+    let endpoint = deepseek_fetch_endpoint(&provider_base_url(
+        &config,
+        "deepseek",
+        DEFAULT_DEEPSEEK_SEARCH_URL,
+    ));
+
+    let client = crate::proxy::configure_http_client(reqwest::Client::builder())
+        .timeout(std::time::Duration::from_secs(WEB_SEARCH_TIMEOUT_SECS))
+        // Fixed official endpoint (or user-configured gateway): never follow a
+        // redirect with an authenticated request to an unrelated service.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Failed to build DeepSeek HTTP client.".to_string())?;
+
+    let mut response = client
+        .post(&endpoint)
+        .bearer_auth(key)
+        .header("Accept", "application/json")
+        .json(&json!({ "url": url }))
+        .send()
+        .await
+        .map_err(|err| {
+            if err.is_timeout() {
+                "DeepSeek fetch timed out. Try again later.".to_string()
+            } else {
+                "Could not reach DeepSeek fetch. Check your network and proxy settings.".to_string()
+            }
+        })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        // Provider errors can echo request data. Return actionable status
+        // guidance without copying response bodies or request headers.
+        let hint = match status.as_u16() {
+            401 | 403 => "Authentication failed. Check your DeepSeek API key and permissions.",
+            402 => "Insufficient balance. Top up your DeepSeek account before retrying.",
+            404 => "No extractable Markdown for this page (site policy, unsupported content, or target error).",
+            408 => "The request timed out. Try again later.",
+            429 => "Rate limit reached. Wait before retrying (Fetch also has per-domain limits).",
+            500..=599 => "The service is temporarily unavailable. Try again later.",
+            _ => "Check the request and your DeepSeek account before retrying.",
+        };
+        return Err(format!(
+            "DeepSeek fetch failed (HTTP {}): {hint}",
+            status.as_u16()
+        ));
+    }
+
+    // Stream with a hard byte cap; never echo provider bodies or headers.
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Failed to read DeepSeek fetch response. Try again later.".to_string())?
+    {
+        if chunk.len() > MAX_DEEPSEEK_FETCH_BYTES.saturating_sub(bytes.len()) {
+            return Err("DeepSeek fetch response exceeds the 8 MiB limit.".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let page: FetchResult = serde_json::from_slice(&bytes).map_err(|_| {
+        "DeepSeek fetch returned an invalid JSON response or unexpected response shape.".to_string()
+    })?;
+    if page.content.trim().is_empty() {
+        return Err("DeepSeek Fetch returned no extractable Markdown for this page.".to_string());
+    }
+    Ok(page)
+}
+
 async fn doubao_search(
     client: &reqwest::Client,
     query: &str,
@@ -4385,6 +4510,47 @@ mod tests {
             deepseek_endpoint("https://gw.example.com/x?k=1"),
             "https://gw.example.com/x/v1/tools/search?k=1"
         );
+    }
+
+    #[test]
+    fn deepseek_fetch_endpoint_normalizes_all_base_forms() {
+        for base in [
+            "https://api.deepseek.com",
+            "https://api.deepseek.com/",
+            "https://api.deepseek.com/v1",
+            "https://api.deepseek.com/v1/tools/search",
+            "https://api.deepseek.com/v1/tools/fetch",
+            "  https://api.deepseek.com/v1  ",
+        ] {
+            assert_eq!(
+                deepseek_fetch_endpoint(base),
+                "https://api.deepseek.com/v1/tools/fetch",
+                "base: {base}"
+            );
+        }
+        // A custom gateway prefix is preserved, like the Search endpoint.
+        assert_eq!(
+            deepseek_fetch_endpoint("https://gw.example.com/deepseek"),
+            "https://gw.example.com/deepseek/v1/tools/fetch"
+        );
+        assert_eq!(
+            deepseek_fetch_endpoint("https://gw.example.com/x?k=1"),
+            "https://gw.example.com/x/v1/tools/fetch?k=1"
+        );
+    }
+
+    #[test]
+    fn valid_fetch_page_url_rejects_unsafe_or_malformed_urls() {
+        assert!(valid_fetch_page_url("https://example.com/page?q=1"));
+        assert!(valid_fetch_page_url("http://localhost:8080/x"));
+        assert!(!valid_fetch_page_url(""));
+        assert!(!valid_fetch_page_url("ftp://example.com/x"));
+        assert!(!valid_fetch_page_url("file:///C:/docs/local.md"));
+        assert!(!valid_fetch_page_url("https://user:pass@example.com/x"));
+        assert!(!valid_fetch_page_url(&format!(
+            "https://example.com/{}",
+            "a".repeat(9000)
+        )));
     }
 
     #[test]

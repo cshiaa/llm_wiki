@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::agent::tools::{run_anytxt_search, run_web_search, AnyTxtConfig, WebSearchConfig};
+use crate::agent::tools::{
+    run_anytxt_search, run_web_fetch, run_web_search, AnyTxtConfig, FetchResult, WebSearchConfig,
+};
 use crate::panic_guard::run_guarded_async;
 
 /// Frontend-facing search result shape. The Rust Agent uses
@@ -34,6 +36,17 @@ pub async fn web_search(
             })
             .collect())
     })
+    .await
+}
+
+/// Read a web page as Markdown through the DeepSeek Fetch API, for desktop
+/// deep research. Deliberately not exposed as an Agent/MCP tool.
+#[tauri::command]
+pub async fn web_fetch(url: String, config: WebSearchConfig) -> Result<FetchResult, String> {
+    run_guarded_async(
+        "web_fetch",
+        async move { run_web_fetch(&url, config).await },
+    )
     .await
 }
 

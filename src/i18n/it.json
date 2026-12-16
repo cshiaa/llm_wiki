@@ -733,7 +733,7 @@
         "instanceUrl": "URL dell'istanza",
         "ollamaHint": "Usa l'API ufficiale Ollama Web Search (`https://ollama.com/api/web_search`). È necessaria una chiave API Ollama.",
         "bochaHint": "Usa l'API ufficiale Bocha Web Search. Crea e gestisci le chiavi API su open.bocha.cn.",
-        "deepseekHint": "Usa l'API DeepSeek Search (`POST /v1/tools/search`). Crea una chiave API su platform.deepseek.com.",
+        "deepseekHint": "Usa l'API DeepSeek Search (`POST /v1/tools/search`). La ricerca approfondita usa la stessa chiave per chiamare l'API Fetch (`POST /v1/tools/fetch`) e leggere il testo completo delle pagine. Crea una chiave API su platform.deepseek.com.",
         "doubaoHint": "Usa l'API Volcengine Doubao Search. Sono supportate sia la versione Custom (`/search_api/web_search`) sia la Global (`/search_api/global_search`), riconosciute dal Base URL.",
         "optionalBaseUrl": "Base URL (opzionale)",
         "optionalBaseUrlHint": "Lascia vuoto per usare l'endpoint ufficiale. Puoi anche incollare l'endpoint completo (ad esempio `/v1/tools/search`): il percorso viene normalizzato e non viene mai aggiunto due volte.",

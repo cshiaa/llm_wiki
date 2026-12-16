@@ -1,5 +1,5 @@
 import { anyTxtSearchSmart, hasConfiguredAnyTxt } from "./anytxt-search"
-import { hasConfiguredSearchProvider, resolveSearchConfig, webSearch } from "./web-search"
+import { hasConfiguredSearchProvider, resolveSearchConfig, webFetch, webSearch, type WebFetchResult } from "./web-search"
 import { streamChat } from "./llm-client"
 import { currentWikiDate } from "./ingest"
 import { fileExists, writeFile, readFile } from "@/commands/fs"
@@ -487,6 +487,60 @@ function hasAnyTxtSource(searchConfig: SearchApiConfig): boolean {
   return sourceMode === "anytxt" || sourceMode === "both"
 }
 
+const MAX_RESEARCH_FETCH_TOTAL_CHARS = 60_000
+const MAX_RESEARCH_FETCH_CHARS_PER_PAGE = 12_000
+const RESEARCH_FETCH_CONCURRENCY = 3
+
+/**
+ * Enrich search results with full Markdown read through the DeepSeek Fetch
+ * API, so the synthesis prompt sees page text instead of snippets alone.
+ * Results with a non-HTTP(S) URL, and any page that fails, keep their original
+ * snippet. Fetch is only available with the DeepSeek provider.
+ */
+export async function readResearchPages(
+  results: import("./web-search").WebSearchResult[],
+  config: SearchApiConfig,
+  deps: { webFetch: typeof webFetch } = { webFetch },
+): Promise<import("./web-search").WebSearchResult[]> {
+  const resolved = resolveSearchConfig(config)
+  if (resolved.provider !== "deepseek" || !resolved.apiKey?.trim()) return results
+
+  const pages = results.filter((r) => /^https?:\/\//i.test(r.url))
+  if (pages.length === 0) return results
+
+  const charsPerPage = Math.min(
+    MAX_RESEARCH_FETCH_CHARS_PER_PAGE,
+    Math.floor(MAX_RESEARCH_FETCH_TOTAL_CHARS / pages.length),
+  )
+  const texts = new Map<string, string>()
+
+  for (let offset = 0; offset < pages.length; offset += RESEARCH_FETCH_CONCURRENCY) {
+    const batch = pages.slice(offset, offset + RESEARCH_FETCH_CONCURRENCY)
+    const settled = await Promise.allSettled(
+      batch.map(async (result): Promise<WebFetchResult> => deps.webFetch(result.url, resolved)),
+    )
+    settled.forEach((item, index) => {
+      if (item.status !== "fulfilled") {
+        console.warn(
+          "[DeepResearch] page read failed; keeping search summary:",
+          item.reason instanceof Error ? item.reason.message : String(item.reason),
+        )
+        return
+      }
+      let text = item.value.content.trim()
+      if (text.length > charsPerPage) {
+        text = text.slice(0, charsPerPage) + "\n\n[Page content truncated for research context.]"
+      }
+      texts.set(batch[index].url, text)
+    })
+  }
+
+  return results.map((result) => ({
+    ...result,
+    snippet: texts.get(result.url) ?? result.snippet,
+  }))
+}
+
 function isActiveProjectPath(projectPath: string): boolean {
   const activePath = useWikiStore.getState().project?.path
   return Boolean(activePath && normalizePath(activePath) === normalizePath(projectPath))
@@ -566,10 +620,14 @@ async function executeResearch(
       return
     }
 
+    // Step 1b: for DeepSeek, read full page Markdown into research results.
+    const researchResults = await readResearchPages(webResults, searchConfig)
+    if (!isActiveProjectPath(pp)) return
+
     // Step 2: LLM synthesis
     if (!updateTaskIfActive(pp, taskId, { status: "synthesizing" })) return
 
-    const searchContext = webResults
+    const searchContext = researchResults
       .map((r, i) => `[${i + 1}] **${r.title}** (${r.source})\n${r.snippet}`)
       .join("\n\n")
 

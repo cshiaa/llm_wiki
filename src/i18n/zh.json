@@ -733,7 +733,7 @@
         "instanceUrl": "实例 URL",
         "ollamaHint": "使用官方 Ollama Web Search API（`https://ollama.com/api/web_search`），需要填写 Ollama API Key。",
         "bochaHint": "使用博查官方网页搜索 API。可前往 open.bocha.cn 创建和管理 API Key。",
-        "deepseekHint": "使用 DeepSeek 官方网页搜索 API（`POST /v1/tools/search`）。可前往 platform.deepseek.com 创建 API Key。",
+        "deepseekHint": "使用 DeepSeek 官方网页搜索 API（`POST /v1/tools/search`）。深度研究还会用同一密钥调用 Fetch API（`POST /v1/tools/fetch`）读取并引用网页正文。可前往 platform.deepseek.com 创建 API Key。",
         "doubaoHint": "使用火山引擎豆包搜索 API，同时支持 Custom 版（`/search_api/web_search`）与 Global 版（`/search_api/global_search`），会按 Base URL 自动识别。",
         "optionalBaseUrl": "Base URL（可选）",
         "optionalBaseUrlHint": "留空即使用官方端点。也可直接粘贴完整端点（如 `/v1/tools/search`），程序会自动识别并避免重复拼接路径。",

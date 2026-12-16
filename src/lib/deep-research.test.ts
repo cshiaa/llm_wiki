@@ -10,6 +10,7 @@ import {
   noResearchSourcesTaskPatch,
   rejectedResearchSourcesTaskPatch,
   researchRelevanceRequestOverrides,
+  readResearchPages,
   researchPageIdFromPath,
   resolveReviewForSavedResearch,
   validateResearchSynthesis,
@@ -617,5 +618,49 @@ describe("collectResearchSources relevance origins", () => {
     expect(out.results).toEqual([localResult])
     expect(out.candidateCount).toBe(2)
     expect(out.rejectedCount).toBe(1)
+  })
+})
+
+describe("readResearchPages", () => {
+  const deepseekConfig = config({ provider: "deepseek", apiKey: "sk-deepseek" })
+
+  it("returns results unchanged when the provider is not DeepSeek", async () => {
+    const fetchMock = vi.fn()
+    const results = await readResearchPages([webResult], config({ provider: "tavily", apiKey: "tvly" }), { webFetch: fetchMock as never })
+    expect(results).toEqual([webResult])
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("replaces snippets with fetched Markdown and keeps failed pages' snippets", async () => {
+    const fileResult: WebSearchResult = { ...webResult, url: "file:///C:/docs/local.md" }
+    const failResult: WebSearchResult = { title: "Fail", url: "https://example.com/fail", snippet: "fail snippet", source: "example.com" }
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === webResult.url) return { title: "Web", content: "# Fetched full text" }
+      throw new Error("page failed")
+    })
+
+    const results = await readResearchPages([webResult, failResult, fileResult], deepseekConfig, { webFetch: fetchMock as never })
+
+    expect(results[0].snippet).toBe("# Fetched full text")
+    expect(results[1].snippet).toBe("fail snippet")
+    expect(results[2].snippet).toBe(webResult.snippet)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenCalledWith(webResult.url, expect.objectContaining({ provider: "deepseek" }))
+  })
+
+  it("truncates over-long page text with a marker and caps total context", async () => {
+    const many = Array.from({ length: 51 }, (_, i) => ({
+      title: `Page ${i}`,
+      url: `https://example.com/${i}`,
+      snippet: "snippet",
+      source: "example.com",
+    }))
+    const fetchMock = vi.fn(async () => ({ title: "x", content: "A".repeat(20_000) }))
+
+    const results = await readResearchPages(many, deepseekConfig, { webFetch: fetchMock as never })
+
+    const perPage = Math.min(12_000, Math.floor(60_000 / 51))
+    expect(results[0].snippet).toBe("A".repeat(perPage) + "\n\n[Page content truncated for research context.]")
+    expect(fetchMock).toHaveBeenCalledTimes(51)
   })
 })

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { hasConfiguredDeepResearchSources, hasConfiguredSearchProvider, resolveSearchConfig, webSearch } from "./web-search"
+import { hasConfiguredDeepResearchSources, hasConfiguredSearchProvider, resolveSearchConfig, webFetch, webSearch } from "./web-search"
 
 const invokeMock = vi.hoisted(() => vi.fn())
 
@@ -177,5 +177,41 @@ describe("webSearch", () => {
       deepResearchSource: "both",
       anyTxt: { enabled: false, endpoint: "" },
     })).toBe(false)
+  })
+})
+
+describe("webFetch", () => {
+  beforeEach(() => {
+    invokeMock.mockReset()
+  })
+
+  it("delegates page reading to the Rust fetch command with the resolved DeepSeek config", async () => {
+    invokeMock.mockResolvedValueOnce({ title: "Page", content: "# Markdown" })
+
+    const result = await webFetch("https://example.com/page", {
+      provider: "deepseek",
+      apiKey: "",
+      providerConfigs: { deepseek: { apiKey: "sk-deepseek", baseUrl: "https://gw.example.com" } },
+    })
+
+    expect(invokeMock).toHaveBeenCalledWith("web_fetch", {
+      url: "https://example.com/page",
+      config: expect.objectContaining({
+        provider: "deepseek",
+        apiKey: "sk-deepseek",
+        providerConfigs: expect.objectContaining({
+          deepseek: expect.objectContaining({ baseUrl: "https://gw.example.com" }),
+        }),
+      }),
+    })
+    expect(result).toEqual({ title: "Page", content: "# Markdown" })
+  })
+
+  it("rejects when the active provider is not DeepSeek or key is blank", async () => {
+    await expect(webFetch("https://example.com", { provider: "tavily", apiKey: "tvly" }))
+      .rejects.toThrow(/DeepSeek/)
+    await expect(webFetch("https://example.com", { provider: "deepseek", apiKey: "" }))
+      .rejects.toThrow(/API key/)
+    expect(invokeMock).not.toHaveBeenCalled()
   })
 })

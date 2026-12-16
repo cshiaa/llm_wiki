@@ -15,6 +15,20 @@ export interface WebSearchResult {
   source: string
 }
 
+export interface WebFetchResult {
+  title: string
+  content: string
+}
+
+/** Read a page as Markdown using the DeepSeek Web Search provider's own key. */
+export async function webFetch(url: string, config: SearchApiConfig): Promise<WebFetchResult> {
+  const resolved = resolveSearchConfig(config)
+  if (resolved.provider !== "deepseek" || !resolved.apiKey?.trim()) {
+    throw new Error("DeepSeek Fetch requires the DeepSeek Web Search provider and its API key in Settings.")
+  }
+  return invoke<WebFetchResult>("web_fetch", { url, config: resolved })
+}
+
 export const DEFAULT_FIRECRAWL_URL = "https://api.firecrawl.dev"
 /** DeepSeek Search (`POST /v1/tools/search`); the version path is appended by Rust. */
 export const DEFAULT_DEEPSEEK_SEARCH_URL = "https://api.deepseek.com"
