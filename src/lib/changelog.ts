@@ -28,6 +28,20 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.6.14",
+    date: "2026-12-16",
+    highlights: {
+      en: [
+        "Fixed frontmatter source arrays being truncated when a filename contains a closing bracket ], which could corrupt page metadata.",
+        "Added virtual scrolling to the knowledge-tree sidebar so large wikis with thousands of pages stay responsive.",
+      ],
+      zh: [
+        "修复来源文件名包含右方括号 ] 时 frontmatter 来源数组被截断、导致页面元数据损坏的问题。",
+        "知识树侧栏新增虚拟滚动，数千页面的大型 Wiki 也能流畅浏览。",
+      ],
+    },
+  },
+  {
     version: "0.6.13",
     date: "2026-10-21",
     highlights: {
