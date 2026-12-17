@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -305,7 +308,11 @@ pub async fn resolve_query_embedding(
     if !cfg.enabled || cfg.endpoint.trim().is_empty() || cfg.model.trim().is_empty() {
         return Ok(None);
     }
-    match fetch_embedding_with_retry(query, &cfg, 0).await {
+    // Search queries stay responsive: oversize auto-halving is off (a query
+    // should never need it), but a 429 still gets a couple of cooldown retries
+    // because a single rate-limited query would otherwise silently fall back
+    // to keyword-only search.
+    match fetch_embedding_with_retry_opts(query, &cfg, 0, 1).await {
         Ok(embedding) => validate_query_embedding(embedding).map(Some),
         Err(err) => {
             eprintln!("[Search] embedding disabled for this request: {err}");
@@ -1173,27 +1180,231 @@ pub fn extract_image_refs(content: &str) -> Vec<SearchImageRef> {
     out
 }
 
+/// Rate-limit retries are independent from the oversize auto-halving budget:
+/// a 429 needs real wall-clock cooldown, not a shorter input.
+const EMBEDDING_RATE_LIMIT_MAX_RETRIES: usize = 6;
+const EMBEDDING_RATE_LIMIT_BASE_DELAY_MS: u64 = 2_000;
+const EMBEDDING_RATE_LIMIT_MAX_DELAY_MS: u64 = 60_000;
+
+/// Earliest instant at which the rate-limited embedding endpoint may be called
+/// again. Shared by every in-flight embedding request in this process: when one
+/// worker sees a 429 it parks the others too, instead of letting them keep
+/// hammering the same account quota until their retry budgets run out.
+static EMBEDDING_RATE_LIMIT_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+static EMBEDDING_JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn embedding_cooldown_remaining() -> Option<Duration> {
+    let guard = EMBEDDING_RATE_LIMIT_UNTIL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.and_then(|until| until.checked_duration_since(Instant::now()))
+}
+
+fn register_embedding_rate_limit(delay: Duration) {
+    if delay.is_zero() {
+        return;
+    }
+    let mut guard = EMBEDDING_RATE_LIMIT_UNTIL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let until = Instant::now() + delay;
+    if guard.map_or(true, |current| until > current) {
+        *guard = Some(until);
+    }
+}
+
+async fn wait_for_embedding_rate_limit() {
+    loop {
+        match embedding_cooldown_remaining() {
+            Some(remaining) if !remaining.is_zero() => tokio::time::sleep(remaining).await,
+            _ => return,
+        }
+    }
+}
+
+#[cfg(test)]
+fn reset_embedding_rate_limit_for_tests() {
+    *EMBEDDING_RATE_LIMIT_UNTIL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+fn next_embedding_jitter() -> u64 {
+    let count = EMBEDDING_JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Delay before the next attempt after a 429. A server-provided Retry-After
+/// wins (clamped to the cap); otherwise exponential backoff with equal jitter
+/// keeps at least half the nominal delay so a hammering client still backs off.
+fn embedding_rate_limit_delay(retry_number: usize, retry_after: Option<Duration>) -> Duration {
+    if let Some(delay) = retry_after {
+        return delay.min(Duration::from_millis(EMBEDDING_RATE_LIMIT_MAX_DELAY_MS));
+    }
+    let shift = retry_number.min(16) as u32;
+    let exponential = EMBEDDING_RATE_LIMIT_BASE_DELAY_MS.saturating_mul(1u64 << shift);
+    let capped = exponential.min(EMBEDDING_RATE_LIMIT_MAX_DELAY_MS);
+    let half = capped / 2;
+    let span = capped - half;
+    let jitter = if span == 0 {
+        0
+    } else {
+        next_embedding_jitter() % (span + 1)
+    };
+    Duration::from_millis(half + jitter)
+}
+
+fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+    {
+        let capped = (ms / 1000.0).min(EMBEDDING_RATE_LIMIT_MAX_DELAY_MS as f64 / 1000.0);
+        return Some(Duration::from_secs_f64(capped));
+    }
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_retry_after_value)
+}
+
+fn parse_retry_after_value(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<f64>() {
+        if seconds.is_finite() && seconds >= 0.0 {
+            let capped =
+                seconds.min(EMBEDDING_RATE_LIMIT_MAX_DELAY_MS as f64 / 1000.0);
+            return Some(Duration::from_secs_f64(capped));
+        }
+        return None;
+    }
+    let target = parse_http_date(trimmed)?;
+    let delta = target
+        .signed_duration_since(chrono::Utc::now())
+        .to_std()
+        .unwrap_or(Duration::ZERO);
+    Some(delta.min(Duration::from_millis(EMBEDDING_RATE_LIMIT_MAX_DELAY_MS)))
+}
+
+fn parse_http_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(date) = chrono::DateTime::parse_from_rfc2822(raw) {
+        return Some(date.with_timezone(&chrono::Utc));
+    }
+    for format in [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %e %H:%M:%S %Y",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, format) {
+            return Some(naive.and_utc());
+        }
+    }
+    None
+}
+
+fn looks_like_rate_limit_error(status: u16, body: &str) -> bool {
+    if status == 429 {
+        return true;
+    }
+    let lower = body.to_lowercase();
+    lower.contains("ratelimit")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("requests are too frequent")
+        || lower.contains("throttl")
+}
+
+fn build_embedding_http_client() -> Result<reqwest::Client, EmbeddingFetchError> {
+    crate::proxy::configure_http_client(reqwest::Client::builder())
+        .timeout(Duration::from_secs(SEARCH_EMBEDDING_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| EmbeddingFetchError::Other(format!("Embedding HTTP client error: {e}")))
+}
+
 pub(crate) async fn fetch_embedding_with_retry(
     text: &str,
     cfg: &SearchEmbeddingConfig,
     max_retries: usize,
 ) -> Result<Vec<f32>, String> {
+    fetch_embedding_with_retry_opts(
+        text,
+        cfg,
+        max_retries,
+        EMBEDDING_RATE_LIMIT_MAX_RETRIES,
+    )
+    .await
+}
+
+pub(crate) async fn fetch_embedding_with_retry_opts(
+    text: &str,
+    cfg: &SearchEmbeddingConfig,
+    max_retries: usize,
+    rate_limit_retries: usize,
+) -> Result<Vec<f32>, String> {
+    let client = build_embedding_http_client().map_err(|err| match err {
+        EmbeddingFetchError::RateLimit { message, .. }
+        | EmbeddingFetchError::Oversize(message)
+        | EmbeddingFetchError::Other(message) => message,
+    })?;
+    fetch_embedding_with_retry_on_client(&client, text, cfg, max_retries, rate_limit_retries).await
+}
+
+async fn fetch_embedding_with_retry_on_client(
+    client: &reqwest::Client,
+    text: &str,
+    cfg: &SearchEmbeddingConfig,
+    max_retries: usize,
+    rate_limit_retries: usize,
+) -> Result<Vec<f32>, String> {
     let mut current = text.to_string();
-    let mut attempts = 0usize;
+    let mut oversize_attempts = 0usize;
+    let mut rate_limit_attempts = 0usize;
     loop {
-        attempts += 1;
-        match fetch_embedding_once(&current, cfg).await {
+        wait_for_embedding_rate_limit().await;
+        match fetch_embedding_once(client, &current, cfg).await {
             Ok(embedding) => return Ok(embedding),
+            Err(EmbeddingFetchError::RateLimit {
+                message,
+                retry_after,
+            }) => {
+                if rate_limit_attempts >= rate_limit_retries {
+                    return Err(message);
+                }
+                let delay = embedding_rate_limit_delay(rate_limit_attempts, retry_after);
+                rate_limit_attempts += 1;
+                eprintln!(
+                    "[Embedding] rate limited; retrying in {} ms ({}/{})",
+                    delay.as_millis(),
+                    rate_limit_attempts,
+                    rate_limit_retries
+                );
+                register_embedding_rate_limit(delay);
+            }
             Err(EmbeddingFetchError::Oversize(message)) => {
-                if attempts <= max_retries
+                if oversize_attempts < max_retries
                     && current.len() > 64
                     && halve_text_on_char_boundary(&mut current)
                 {
+                    oversize_attempts += 1;
                     eprintln!(
-                        "[Embedding] auto-halving after oversize error at {} chars; retrying at {} chars ({attempts}/{})",
+                        "[Embedding] auto-halving after oversize error at {} chars; retrying at {} chars ({}/{})",
                         text.chars().count(),
                         current.chars().count(),
-                        max_retries + 1
+                        oversize_attempts,
+                        max_retries
                     );
                     continue;
                 }
@@ -1219,14 +1430,61 @@ pub(crate) async fn fetch_embedding_batch(
             "This embedding provider does not use the OpenAI-compatible batch format".to_string(),
         );
     }
+    let client = build_embedding_http_client().map_err(|err| match err {
+        EmbeddingFetchError::RateLimit { message, .. }
+        | EmbeddingFetchError::Oversize(message)
+        | EmbeddingFetchError::Other(message) => message,
+    })?;
+    fetch_embedding_batch_with_retry(
+        &client,
+        texts,
+        cfg,
+        EMBEDDING_RATE_LIMIT_MAX_RETRIES,
+    )
+    .await
+}
 
+async fn fetch_embedding_batch_with_retry(
+    client: &reqwest::Client,
+    texts: &[String],
+    cfg: &SearchEmbeddingConfig,
+    rate_limit_retries: usize,
+) -> Result<Vec<Vec<f32>>, String> {
+    let mut rate_limit_attempts = 0usize;
+    loop {
+        wait_for_embedding_rate_limit().await;
+        match fetch_embedding_batch_once(client, texts, cfg).await {
+            Ok(vectors) => return Ok(vectors),
+            Err(EmbeddingFetchError::RateLimit {
+                message,
+                retry_after,
+            }) => {
+                if rate_limit_attempts >= rate_limit_retries {
+                    return Err(message);
+                }
+                let delay = embedding_rate_limit_delay(rate_limit_attempts, retry_after);
+                rate_limit_attempts += 1;
+                eprintln!(
+                    "[Embedding] batch rate limited; retrying in {} ms ({}/{})",
+                    delay.as_millis(),
+                    rate_limit_attempts,
+                    rate_limit_retries
+                );
+                register_embedding_rate_limit(delay);
+            }
+            Err(EmbeddingFetchError::Oversize(message))
+            | Err(EmbeddingFetchError::Other(message)) => return Err(message),
+        }
+    }
+}
+
+async fn fetch_embedding_batch_once(
+    client: &reqwest::Client,
+    texts: &[String],
+    cfg: &SearchEmbeddingConfig,
+) -> Result<Vec<Vec<f32>>, EmbeddingFetchError> {
     let endpoint = volcengine_embedding_endpoint(cfg);
-    let mut req = crate::proxy::configure_http_client(reqwest::Client::builder())
-        .timeout(std::time::Duration::from_secs(
-            SEARCH_EMBEDDING_TIMEOUT_SECS,
-        ))
-        .build()
-        .map_err(|e| format!("Embedding HTTP client error: {e}"))?
+    let mut req = client
         .post(&endpoint)
         .header("Content-Type", "application/json");
     if is_local_or_private_http_endpoint(&endpoint) {
@@ -1252,25 +1510,32 @@ pub(crate) async fn fetch_embedding_batch(
         .json(&json!({ "model": cfg.model, "input": texts }))
         .send()
         .await
-        .map_err(|e| format!("Embedding batch request failed: {e}"))?;
+        .map_err(|e| EmbeddingFetchError::Other(format!("Embedding batch request failed: {e}")))?;
     let status = response.status();
+    let retry_after = parse_retry_after_header(response.headers());
     let response_text = response
         .text()
         .await
-        .map_err(|e| format!("Embedding batch response read failed: {e}"))?;
+        .map_err(|e| EmbeddingFetchError::Other(format!("Embedding batch response read failed: {e}")))?;
     if !status.is_success() {
-        return Err(format!(
-            "Embedding batch API HTTP {status}: {}",
-            response_text.chars().take(200).collect::<String>()
-        ));
+        let preview = response_text.chars().take(200).collect::<String>();
+        if looks_like_rate_limit_error(status.as_u16(), &response_text) {
+            return Err(EmbeddingFetchError::RateLimit {
+                message: format!("Embedding batch API HTTP {status}: {preview}"),
+                retry_after,
+            });
+        }
+        return Err(EmbeddingFetchError::Other(format!(
+            "Embedding batch API HTTP {status}: {preview}"
+        )));
     }
     let data: Value = serde_json::from_str(&response_text).map_err(|e| {
-        format!(
+        EmbeddingFetchError::Other(format!(
             "Embedding batch response parse failed: {e}: {}",
             response_text.chars().take(200).collect::<String>()
-        )
+        ))
     })?;
-    parse_embedding_batch_values(&data, texts.len())
+    parse_embedding_batch_values(&data, texts.len()).map_err(EmbeddingFetchError::Other)
 }
 
 pub(crate) fn supports_embedding_batch(cfg: &SearchEmbeddingConfig) -> bool {
@@ -1340,10 +1605,15 @@ fn halve_text_on_char_boundary(text: &mut String) -> bool {
 
 enum EmbeddingFetchError {
     Oversize(String),
+    RateLimit {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     Other(String),
 }
 
 async fn fetch_embedding_once(
+    client: &reqwest::Client,
     text: &str,
     cfg: &SearchEmbeddingConfig,
 ) -> Result<Vec<f32>, EmbeddingFetchError> {
@@ -1354,12 +1624,7 @@ async fn fetch_embedding_once(
     } else {
         volcengine_embedding_endpoint(cfg)
     };
-    let mut req = crate::proxy::configure_http_client(reqwest::Client::builder())
-        .timeout(std::time::Duration::from_secs(
-            SEARCH_EMBEDDING_TIMEOUT_SECS,
-        ))
-        .build()
-        .map_err(|e| EmbeddingFetchError::Other(format!("Embedding HTTP client error: {e}")))?
+    let mut req = client
         .post(&endpoint)
         .header("Content-Type", "application/json");
     // Browser-based local model servers often require a browser-like
@@ -1401,12 +1666,19 @@ async fn fetch_embedding_once(
         .await
         .map_err(|e| EmbeddingFetchError::Other(format!("Embedding request failed: {e}")))?;
     let status = resp.status();
+    let retry_after = parse_retry_after_header(resp.headers());
     let text = resp
         .text()
         .await
         .map_err(|e| EmbeddingFetchError::Other(format!("Embedding response read failed: {e}")))?;
     if !status.is_success() {
         let preview = text.chars().take(200).collect::<String>();
+        if looks_like_rate_limit_error(status.as_u16(), &text) {
+            return Err(EmbeddingFetchError::RateLimit {
+                message: format!("Embedding API HTTP {status}: {preview}"),
+                retry_after,
+            });
+        }
         if looks_like_oversize_error(status.as_u16(), &text) {
             return Err(EmbeddingFetchError::Oversize(format!(
                 "Embedding API HTTP {status}: {preview}"
@@ -2449,5 +2721,309 @@ mod tests {
         assert!(parse_embedding_batch_values(&response, 2)
             .unwrap_err()
             .contains("duplicate"));
+    }
+
+    // ── Embedding rate-limit backoff ────────────────────────────────────
+
+    use std::io::{Read as IoRead, Write as IoWrite};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration as StdDuration, Instant as StdInstant};
+
+    struct MockEmbeddingResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    fn mock_embedding_response(status: u16, headers: &[(&str, &str)], body: &str) -> MockEmbeddingResponse {
+        MockEmbeddingResponse {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            body: body.to_string(),
+        }
+    }
+
+    /// Serves a fixed sequence of responses on a loopback TCP port that
+    /// speaks just enough HTTP/1.1 for reqwest to complete one JSON POST per
+    /// response. Returns (endpoint, arrival timestamps, server thread).
+    fn embedding_mock_server(
+        responses: Vec<MockEmbeddingResponse>,
+    ) -> (String, Arc<StdMutex<Vec<StdInstant>>>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock embedding server");
+        let port = listener.local_addr().unwrap().port();
+        let arrivals: Arc<StdMutex<Vec<StdInstant>>> = Arc::new(StdMutex::new(Vec::new()));
+        let arrivals_shared = Arc::clone(&arrivals);
+        let handle = std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept embedding request");
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..head_end]).to_lowercase();
+                        let content_length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if request.len() >= head_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                arrivals_shared.lock().unwrap().push(StdInstant::now());
+                let reason = if response.status == 200 { "OK" } else { "Error" };
+                let mut raw = format!("HTTP/1.1 {} {}\r\n", response.status, reason);
+                for (name, value) in &response.headers {
+                    raw.push_str(&format!("{name}: {value}\r\n"));
+                }
+                raw.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.body.len(),
+                    response.body
+                ));
+                let _ = stream.write_all(raw.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (
+            format!("http://127.0.0.1:{port}/v1/embeddings"),
+            arrivals,
+            handle,
+        )
+    }
+
+    fn test_embedding_config(endpoint: &str) -> SearchEmbeddingConfig {
+        SearchEmbeddingConfig {
+            enabled: true,
+            endpoint: endpoint.to_string(),
+            api_key: String::new(),
+            model: "test-embed".to_string(),
+            output_dimensionality: None,
+            extra_headers: None,
+            max_chunk_chars: None,
+            overlap_chunk_chars: None,
+        }
+    }
+
+    fn test_embedding_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build test embedding client")
+    }
+
+    /// Serializes tests that touch the process-wide rate-limit cooldown and
+    /// always leaves the cooldown cleared when the test ends.
+    static EMBEDDING_RATE_LIMIT_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+    struct EmbeddingRateLimitTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for EmbeddingRateLimitTestGuard {
+        fn drop(&mut self) {
+            reset_embedding_rate_limit_for_tests();
+        }
+    }
+
+    fn lock_embedding_rate_limit_state() -> EmbeddingRateLimitTestGuard {
+        let lock = EMBEDDING_RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_embedding_rate_limit_for_tests();
+        EmbeddingRateLimitTestGuard { _lock: lock }
+    }
+
+    #[test]
+    fn parses_retry_after_seconds_dates_and_caps() {
+        assert_eq!(parse_retry_after_value("0"), Some(StdDuration::ZERO));
+        assert_eq!(
+            parse_retry_after_value("1.5"),
+            Some(StdDuration::from_millis(1500))
+        );
+        assert_eq!(
+            parse_retry_after_value("3600"),
+            Some(StdDuration::from_millis(
+                EMBEDDING_RATE_LIMIT_MAX_DELAY_MS
+            ))
+        );
+        assert_eq!(parse_retry_after_value("-1"), None);
+        assert_eq!(parse_retry_after_value("soon"), None);
+        assert_eq!(parse_retry_after_value(""), None);
+
+        let future = chrono::Utc::now() + chrono::Duration::seconds(30);
+        let future_date = future.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let parsed = parse_retry_after_value(&future_date).expect("HTTP date should parse");
+        assert!(
+            parsed >= StdDuration::from_secs(1) && parsed <= StdDuration::from_secs(31),
+            "unexpected parsed Retry-After: {parsed:?}"
+        );
+
+        let past = chrono::Utc::now() - chrono::Duration::seconds(30);
+        let past_date = past.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        assert_eq!(parse_retry_after_value(&past_date), Some(StdDuration::ZERO));
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "retry-after-ms",
+            reqwest::header::HeaderValue::from_static("1500"),
+        );
+        assert_eq!(
+            parse_retry_after_header(&headers),
+            Some(StdDuration::from_millis(1500))
+        );
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("3"),
+        );
+        assert_eq!(
+            parse_retry_after_header(&headers),
+            Some(StdDuration::from_secs(3))
+        );
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "retry-after-ms",
+            reqwest::header::HeaderValue::from_static("-5"),
+        );
+        assert_eq!(parse_retry_after_header(&headers), None);
+    }
+
+    #[test]
+    fn rate_limit_delay_honors_retry_after_and_caps_backoff() {
+        assert_eq!(
+            embedding_rate_limit_delay(0, Some(StdDuration::from_secs(4))),
+            StdDuration::from_secs(4)
+        );
+        assert_eq!(
+            embedding_rate_limit_delay(0, Some(StdDuration::from_secs(3600))),
+            StdDuration::from_millis(EMBEDDING_RATE_LIMIT_MAX_DELAY_MS)
+        );
+        for retry in 0..12usize {
+            let delay = embedding_rate_limit_delay(retry, None);
+            let nominal = EMBEDDING_RATE_LIMIT_BASE_DELAY_MS
+                .saturating_mul(1u64 << retry.min(16))
+                .min(EMBEDDING_RATE_LIMIT_MAX_DELAY_MS);
+            assert!(
+                delay >= StdDuration::from_millis(nominal / 2),
+                "retry {retry}: {delay:?}"
+            );
+            assert!(
+                delay <= StdDuration::from_millis(nominal),
+                "retry {retry}: {delay:?}"
+            );
+        }
+        let first = embedding_rate_limit_delay(0, None);
+        let later = embedding_rate_limit_delay(10, None);
+        assert!(first >= StdDuration::from_secs(1) && first <= StdDuration::from_secs(2));
+        assert!(later >= StdDuration::from_secs(30));
+        assert!(later <= StdDuration::from_secs(60));
+    }
+
+    #[test]
+    fn detects_rate_limit_responses() {
+        assert!(looks_like_rate_limit_error(429, ""));
+        assert!(looks_like_rate_limit_error(
+            400,
+            r#"{"error":"Too Many Requests"}"#
+        ));
+        assert!(looks_like_rate_limit_error(403, "account rate_limit exceeded"));
+        assert!(looks_like_rate_limit_error(400, "requests are too frequent"));
+        assert!(!looks_like_rate_limit_error(500, "internal server error"));
+        assert!(!looks_like_rate_limit_error(400, "invalid model"));
+    }
+
+    #[tokio::test]
+    async fn single_embedding_retries_rate_limited_request_then_succeeds() {
+        let _guard = lock_embedding_rate_limit_state();
+        let (endpoint, arrivals, server) = embedding_mock_server(vec![
+            mock_embedding_response(429, &[("Retry-After-Ms", "120")], "slow down"),
+            mock_embedding_response(429, &[("Retry-After", "0")], "still slow"),
+            mock_embedding_response(200, &[], r#"{"data":[{"embedding":[0.25,0.75]}]}"#),
+        ]);
+        let cfg = test_embedding_config(&endpoint);
+        let client = test_embedding_client();
+        let vector = fetch_embedding_with_retry_on_client(&client, "hello", &cfg, 0, 2)
+            .await
+            .expect("embedding should succeed once the rate limit clears");
+        assert_eq!(vector, vec![0.25, 0.75]);
+        server.join().unwrap();
+        let arrivals = arrivals.lock().unwrap();
+        assert_eq!(arrivals.len(), 3);
+        let gap = arrivals[1].duration_since(arrivals[0]);
+        assert!(
+            gap >= StdDuration::from_millis(100),
+            "client should wait for Retry-After-Ms before retrying, gap was {gap:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedding_gives_up_after_rate_limit_retry_budget() {
+        let _guard = lock_embedding_rate_limit_state();
+        let (endpoint, arrivals, server) = embedding_mock_server(vec![
+            mock_embedding_response(429, &[("Retry-After", "0")], "slow down"),
+            mock_embedding_response(429, &[("Retry-After", "0")], "still slow"),
+        ]);
+        let cfg = test_embedding_config(&endpoint);
+        let client = test_embedding_client();
+        let err = fetch_embedding_with_retry_on_client(&client, "hello", &cfg, 0, 1)
+            .await
+            .expect_err("rate limit retry budget should be exhausted");
+        assert!(err.contains("429"), "unexpected error: {err}");
+        assert!(err.contains("still slow"), "unexpected error: {err}");
+        server.join().unwrap();
+        assert_eq!(arrivals.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn non_rate_limit_errors_are_not_retried() {
+        let _guard = lock_embedding_rate_limit_state();
+        let (endpoint, arrivals, server) = embedding_mock_server(vec![mock_embedding_response(
+            400,
+            &[],
+            r#"{"error":"invalid model"}"#,
+        )]);
+        let cfg = test_embedding_config(&endpoint);
+        let client = test_embedding_client();
+        let err = fetch_embedding_with_retry_on_client(&client, "hello", &cfg, 3, 3)
+            .await
+            .expect_err("bad request should fail immediately");
+        assert!(err.contains("400"), "unexpected error: {err}");
+        server.join().unwrap();
+        assert_eq!(arrivals.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_embedding_retries_rate_limited_request_then_succeeds() {
+        let _guard = lock_embedding_rate_limit_state();
+        let (endpoint, arrivals, server) = embedding_mock_server(vec![
+            mock_embedding_response(429, &[("Retry-After", "0")], "slow down"),
+            mock_embedding_response(
+                200,
+                &[],
+                r#"{"data":[{"index":1,"embedding":[0.3,0.4]},{"index":0,"embedding":[0.1,0.2]}]}"#,
+            ),
+        ]);
+        let cfg = test_embedding_config(&endpoint);
+        let client = test_embedding_client();
+        let texts = vec!["a".to_string(), "b".to_string()];
+        let vectors = fetch_embedding_batch_with_retry(&client, &texts, &cfg, 2)
+            .await
+            .expect("batch should succeed after retry");
+        assert_eq!(vectors, vec![vec![0.1, 0.2], vec![0.3, 0.4]]);
+        server.join().unwrap();
+        assert_eq!(arrivals.lock().unwrap().len(), 2);
     }
 }
