@@ -26,6 +26,8 @@ vi.mock("@/commands/fs", () => ({
   readFile: vi.fn(),
   listDirectory: vi.fn(),
   fileExists: vi.fn().mockResolvedValue(false),
+  writeFileAtomic: vi.fn().mockResolvedValue(undefined),
+  deleteFile: vi.fn().mockResolvedValue(undefined),
 }))
 
 import {
@@ -37,6 +39,7 @@ import {
   legacyVectorRowCount,
   dropLegacyVectorTable,
   getEmbeddingCount,
+  getEmbeddingReindexResumeInfo,
   removePageEmbedding,
   resetEmbeddingOptimizeAccountingForTests,
   extractEmbeddingTitle,
@@ -1492,12 +1495,20 @@ describe("embedAllPages", () => {
   // via dynamic import so per-test setup can script them.
   let listDirectoryMock: ReturnType<typeof vi.fn>
   let readFileMock: ReturnType<typeof vi.fn>
+  let writeFileAtomicMock: ReturnType<typeof vi.fn>
+  let deleteFileMock: ReturnType<typeof vi.fn>
   beforeEach(async () => {
     const fs = await import("@/commands/fs")
     listDirectoryMock = fs.listDirectory as ReturnType<typeof vi.fn>
     readFileMock = fs.readFile as ReturnType<typeof vi.fn>
+    writeFileAtomicMock = fs.writeFileAtomic as ReturnType<typeof vi.fn>
+    deleteFileMock = fs.deleteFile as ReturnType<typeof vi.fn>
     listDirectoryMock.mockReset()
     readFileMock.mockReset()
+    writeFileAtomicMock.mockReset()
+    writeFileAtomicMock.mockResolvedValue(undefined)
+    deleteFileMock.mockReset()
+    deleteFileMock.mockResolvedValue(undefined)
     // Default: every upsert succeeds. Each embed returns a shared
     // vector via mockHttpFetch — set per-test.
     mockInvoke.mockResolvedValue(undefined)
@@ -1617,7 +1628,7 @@ describe("embedAllPages", () => {
     expect(pageIds).toEqual(["rope", "sub/attention"])
   })
 
-  it("clears the chunk table before a forced rebuild", async () => {
+  it("rebuilds every page without clearing the chunk table up front", async () => {
     listDirectoryMock.mockResolvedValueOnce(makeTree())
     readFileMock.mockResolvedValue("# Title\n\nBody.")
     mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
@@ -1626,13 +1637,20 @@ describe("embedAllPages", () => {
       "/proj",
       cfg,
       undefined,
-      { clearExisting: true },
+    { clearExisting: true },
     )
 
     expect(count).toBe(2)
     const commands = mockInvoke.mock.calls.map((call) => call[0])
-    expect(commands[0]).toBe("vector_clear_chunks")
+    expect(commands).not.toContain("vector_clear_chunks")
     expect(commands.filter((cmd) => cmd === "vector_upsert_chunks")).toHaveLength(2)
+    expect(commands).toContain("vector_list_chunk_pages")
+    expect(commands).toContain("vector_drop_legacy")
+    expect(writeFileAtomicMock).toHaveBeenCalledWith(
+      "/proj/.llm-wiki/embedding-reindex.json",
+      expect.any(String),
+    )
+    expect(deleteFileMock).toHaveBeenCalledWith("/proj/.llm-wiki/embedding-reindex.json")
   })
 
   it("does not clear the chunk table during ordinary embedAllPages runs", async () => {
@@ -1667,7 +1685,7 @@ describe("embedAllPages", () => {
     await embedAllPages("/proj", cfg, undefined, { clearExisting: true })
 
     const commands = mockInvoke.mock.calls.map((call) => call[0])
-    expect(commands[0]).toBe("vector_clear_chunks")
+    expect(commands).not.toContain("vector_clear_chunks")
     expect(commands.filter((command) => command === "vector_upsert_chunks")).toHaveLength(2)
     expect(commands).toContain("vector_optimize_chunks")
     expect(commands.indexOf("vector_optimize_chunks")).toBeGreaterThan(commands.lastIndexOf("vector_upsert_chunks"))
@@ -1708,7 +1726,7 @@ describe("embedAllPages", () => {
 
     await expect(embedAllPages("/proj", cfg, undefined, { clearExisting: true })).resolves.toBe(2)
     const commands = mockInvoke.mock.calls.map((call) => call[0])
-    expect(commands[0]).toBe("vector_clear_chunks")
+    expect(commands).not.toContain("vector_clear_chunks")
     expect(commands).toContain("vector_optimize_chunks")
     expect(commands).toContain("vector_drop_legacy")
     expect(warn).toHaveBeenCalledWith(
@@ -1725,7 +1743,7 @@ describe("embedAllPages", () => {
     await expect(embedAllPages("/proj", cfg, undefined, { clearExisting: true })).resolves.toBe(2)
 
     const commands = mockInvoke.mock.calls.map((call) => call[0])
-    expect(commands).toContain("vector_clear_chunks")
+    expect(commands).not.toContain("vector_clear_chunks")
     expect(commands).toContain("vector_drop_legacy")
     expect(commands.indexOf("vector_drop_legacy")).toBeGreaterThan(commands.lastIndexOf("vector_upsert_chunks"))
   })
@@ -1802,6 +1820,7 @@ describe("embedAllPages", () => {
       { name: "body.md", path: "/proj/wiki/body.md", is_dir: false },
     ])
     readFileMock
+      .mockResolvedValueOnce("")
       .mockResolvedValueOnce("---\ntitle: Empty Stub\n---\n")
       .mockResolvedValueOnce("# Body\n\nThis page has content.")
     mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
@@ -1815,7 +1834,7 @@ describe("embedAllPages", () => {
 
     expect(count).toBe(1)
     const commands = mockInvoke.mock.calls.map((call) => call[0])
-    expect(commands[0]).toBe("vector_clear_chunks")
+    expect(commands).not.toContain("vector_clear_chunks")
     expect(commands).toContain("vector_drop_legacy")
     const upserts = mockInvoke.mock.calls.filter((call) => call[0] === "vector_upsert_chunks")
     expect(upserts).toHaveLength(1)
@@ -1827,7 +1846,9 @@ describe("embedAllPages", () => {
     listDirectoryMock.mockResolvedValueOnce([
       { name: "partial.md", path: "/proj/wiki/partial.md", is_dir: false },
     ])
-    readFileMock.mockResolvedValueOnce(`${"First chunk body. ".repeat(20)}\n\n${"Second chunk body. ".repeat(20)}`)
+    readFileMock
+      .mockResolvedValueOnce("")
+      .mockResolvedValueOnce(`${"First chunk body. ".repeat(20)}\n\n${"Second chunk body. ".repeat(20)}`)
     const smallChunks = { ...cfg, maxChunkChars: 220, overlapChunkChars: 0 }
     mockHttpFetch
       .mockResolvedValueOnce(okResponse([0.5]))
@@ -1853,7 +1874,7 @@ describe("embedAllPages", () => {
     expect(commands).not.toContain("vector_drop_legacy")
   })
 
-  it("surfaces an incomplete-index warning when forced rebuild write fails after clearing", async () => {
+  it("records a failed page write in the checkpoint and keeps the other pages", async () => {
     listDirectoryMock.mockResolvedValueOnce([
       { name: "a.md", path: "/proj/wiki/a.md", is_dir: false },
       { name: "b.md", path: "/proj/wiki/b.md", is_dir: false },
@@ -1874,12 +1895,20 @@ describe("embedAllPages", () => {
       cfg,
       undefined,
       { clearExisting: true },
-    )).rejects.toThrow("rebuilt index may be incomplete")
+    )).rejects.toThrow("1 of 2 pages could not be embedded")
 
     const commands = mockInvoke.mock.calls.map((call) => call[0])
-    expect(commands[0]).toBe("vector_clear_chunks")
+    expect(commands).not.toContain("vector_clear_chunks")
     expect(commands.filter((command) => command === "vector_upsert_chunks")).toHaveLength(2)
     expect(commands).not.toContain("vector_drop_legacy")
+
+    const manifestWrites = writeFileAtomicMock.mock.calls.filter(
+      ([file]) => file === "/proj/.llm-wiki/embedding-reindex.json",
+    )
+    const manifest = JSON.parse(manifestWrites[manifestWrites.length - 1][1] as string)
+    expect(manifest.done).toEqual(["a"])
+    expect(manifest.empty).toEqual([])
+    expect(manifest.pending).toEqual(["b"])
   })
 
   it("clears stale chunks when forced rebuild has no content pages in a readable wiki tree", async () => {
@@ -1909,7 +1938,9 @@ describe("embedAllPages", () => {
     listDirectoryMock.mockResolvedValueOnce([
       { name: "empty.md", path: "/proj/wiki/empty.md", is_dir: false },
     ])
-    readFileMock.mockResolvedValueOnce("---\ntitle: Empty Stub\n---\n")
+    readFileMock
+      .mockResolvedValueOnce("")
+      .mockResolvedValueOnce("---\ntitle: Empty Stub\n---\n")
     mockInvoke.mockImplementation(async (command) => {
       if (command === "vector_count_chunks") return 5
       return undefined
@@ -2028,6 +2059,126 @@ describe("embedAllPages", () => {
     const upserts = mockInvoke.mock.calls.filter((c) => c[0] === "vector_upsert_chunks")
     expect(upserts).toHaveLength(1)
     expect((upserts[0][1] as { pageId: string }).pageId).toBe("b")
+  })
+
+  it("resumes a forced rebuild and only re-embeds pages left pending", async () => {
+    listDirectoryMock.mockResolvedValue([
+      { name: "a.md", path: "/proj/wiki/a.md", is_dir: false },
+      { name: "b.md", path: "/proj/wiki/b.md", is_dir: false },
+    ])
+    readFileMock.mockResolvedValue("# Title\n\nBody.")
+    mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
+    let upsertCount = 0
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "vector_upsert_chunks") {
+        upsertCount++
+        if (upsertCount === 2) throw new Error("lancedb write failed")
+      }
+      return undefined
+    })
+
+    await expect(embedAllPages("/proj", cfg, undefined, { clearExisting: true }))
+      .rejects.toThrow("1 of 2 pages could not be embedded")
+    const manifestWrites = writeFileAtomicMock.mock.calls.filter(
+      ([file]) => file === "/proj/.llm-wiki/embedding-reindex.json",
+    )
+    const savedManifest = manifestWrites[manifestWrites.length - 1][1] as string
+    expect(JSON.parse(savedManifest).pending).toEqual(["b"])
+    expect(JSON.parse(savedManifest).done).toEqual(["a"])
+
+    // Settings reads the same manifest to label the retry button.
+    readFileMock.mockImplementation(async (path: string) =>
+      path === "/proj/.llm-wiki/embedding-reindex.json" ? savedManifest : "# Title\n\nBody.")
+    await expect(getEmbeddingReindexResumeInfo("/proj", cfg)).resolves.toMatchObject({
+      pending: 1,
+      total: 2,
+    })
+
+    mockInvoke.mockReset()
+    mockInvoke.mockResolvedValue(undefined)
+    mockHttpFetch.mockReset()
+    mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
+    writeFileAtomicMock.mockClear()
+    deleteFileMock.mockClear()
+
+    await expect(embedAllPages("/proj", cfg, undefined, { clearExisting: true })).resolves.toBe(1)
+    expect(mockHttpFetch).toHaveBeenCalledTimes(1)
+    const upserts = mockInvoke.mock.calls.filter((call) => call[0] === "vector_upsert_chunks")
+    expect(upserts).toHaveLength(1)
+    expect((upserts[0][1] as { pageId: string }).pageId).toBe("b")
+    expect(deleteFileMock).toHaveBeenCalledWith("/proj/.llm-wiki/embedding-reindex.json")
+  })
+
+  it("starts a fresh rebuild when the embedding configuration changed", async () => {
+    listDirectoryMock.mockResolvedValue([
+      { name: "a.md", path: "/proj/wiki/a.md", is_dir: false },
+      { name: "b.md", path: "/proj/wiki/b.md", is_dir: false },
+    ])
+    readFileMock.mockResolvedValue("# Title\n\nBody.")
+    mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
+    let upsertCount = 0
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "vector_upsert_chunks") {
+        upsertCount++
+        if (upsertCount === 2) throw new Error("lancedb write failed")
+      }
+      return undefined
+    })
+    await expect(embedAllPages("/proj", cfg, undefined, { clearExisting: true }))
+      .rejects.toThrow("1 of 2 pages could not be embedded")
+    const manifestWrites = writeFileAtomicMock.mock.calls.filter(
+      ([file]) => file === "/proj/.llm-wiki/embedding-reindex.json",
+    )
+    const savedManifest = manifestWrites[manifestWrites.length - 1][1] as string
+    readFileMock.mockImplementation(async (path: string) =>
+      path === "/proj/.llm-wiki/embedding-reindex.json" ? savedManifest : "# Title\n\nBody.")
+
+    await expect(getEmbeddingReindexResumeInfo("/proj", { ...cfg, model: "other-model" }))
+      .resolves.toBeNull()
+
+    mockInvoke.mockReset()
+    mockInvoke.mockResolvedValue(undefined)
+    mockHttpFetch.mockReset()
+    mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
+
+    await expect(embedAllPages("/proj", { ...cfg, model: "other-model" }, undefined, {
+      clearExisting: true,
+    })).resolves.toBe(2)
+    expect(mockHttpFetch).toHaveBeenCalledTimes(2)
+    const upserts = mockInvoke.mock.calls.filter((call) => call[0] === "vector_upsert_chunks")
+    expect(upserts.map((call) => (call[1] as { pageId: string }).pageId).sort()).toEqual(["a", "b"])
+  })
+
+  it("removes stale vectors for pages that no longer exist during forced rebuild", async () => {
+    listDirectoryMock.mockResolvedValueOnce([
+      { name: "keep.md", path: "/proj/wiki/keep.md", is_dir: false },
+    ])
+    readFileMock.mockResolvedValue("# Title\n\nBody.")
+    mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "vector_list_chunk_pages") return ["keep", "gone"]
+      return undefined
+    })
+
+    await expect(embedAllPages("/proj", cfg, undefined, { clearExisting: true })).resolves.toBe(1)
+    const deletes = mockInvoke.mock.calls.filter((call) => call[0] === "vector_delete_page")
+    expect(deletes).toHaveLength(1)
+    expect(deletes[0][1]).toEqual({ projectPath: "/proj", pageId: "gone" })
+  })
+
+  it("leaves the existing index untouched when the checkpoint cannot be written", async () => {
+    listDirectoryMock.mockResolvedValueOnce(makeTree())
+    readFileMock.mockResolvedValue("# Title\n\nBody.")
+    mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
+    writeFileAtomicMock.mockRejectedValueOnce(new Error("disk full"))
+
+    await expect(embedAllPages("/proj", cfg, undefined, { clearExisting: true }))
+      .rejects.toThrow("Could not write the embedding re-index checkpoint")
+    const commands = mockInvoke.mock.calls.map((call) => call[0])
+    expect(commands).not.toContain("vector_clear_chunks")
+    expect(commands).not.toContain("vector_upsert_chunks")
+    expect(commands).not.toContain("vector_drop_legacy")
+    expect(mockHttpFetch).not.toHaveBeenCalled()
   })
 })
 

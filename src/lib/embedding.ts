@@ -21,7 +21,7 @@
  * transport is shared by UI and backend callers.
  */
 
-import { readFile, listDirectory } from "@/commands/fs"
+import { readFile, listDirectory, writeFileAtomic, deleteFile } from "@/commands/fs"
 import { invoke } from "@tauri-apps/api/core"
 import type { EmbeddingConfig } from "@/stores/wiki-store"
 import type { FileNode } from "@/types/wiki"
@@ -276,6 +276,15 @@ async function vectorCountChunks(projectPath: string): Promise<number> {
   return await invoke("vector_count_chunks", {
     projectPath: normalizePath(projectPath),
   })
+}
+
+async function vectorListChunkPages(projectPath: string): Promise<string[]> {
+  const result: unknown = await invoke("vector_list_chunk_pages", {
+    projectPath: normalizePath(projectPath),
+  })
+  return Array.isArray(result)
+    ? result.filter((id): id is string => typeof id === "string")
+    : []
 }
 
 async function vectorClearChunks(projectPath: string): Promise<void> {
@@ -569,6 +578,118 @@ async function preparePageEmbeddingRowsWithRetry(
   return best
 }
 
+// ── Forced-rebuild checkpoint (resume after failures) ────────────────────
+
+const EMBEDDING_REINDEX_MANIFEST_VERSION = 1
+const EMBEDDING_REINDEX_MANIFEST_RELATIVE_PATH = ".llm-wiki/embedding-reindex.json"
+const REINDEX_MANIFEST_SAVE_PAGE_INTERVAL = 5
+const REINDEX_MANIFEST_SAVE_INTERVAL_MS = 3000
+
+/**
+ * Checkpoint for a forced re-index. `done` lists pages whose vectors were
+ * written in this rebuild session, `empty` lists pages whose Markdown has
+ * no chunks, and `pending` lists pages that are still waiting. The
+ * fingerprint pins the embedding configuration: changing the model,
+ * endpoint, dimension or chunking invalidates the checkpoint so a resumed
+ * rebuild never mixes vectors from two incompatible configurations.
+ */
+export interface EmbeddingReindexManifest {
+  version: number
+  fingerprint: string
+  startedAt: string
+  done: string[]
+  empty: string[]
+  pending: string[]
+}
+
+export interface EmbeddingReindexResumeInfo {
+  pending: number
+  total: number
+  startedAt: string
+}
+
+function embeddingReindexManifestPath(projectPath: string): string {
+  return `${normalizePath(projectPath).replace(/\/+$/, "")}/${EMBEDDING_REINDEX_MANIFEST_RELATIVE_PATH}`
+}
+
+function embeddingReindexFingerprint(cfg: EmbeddingConfig): string {
+  return JSON.stringify([
+    cfg.model,
+    normalizePath(cfg.endpoint ?? ""),
+    cfg.outputDimensionality ?? null,
+    cfg.maxChunkChars ?? 1000,
+    cfg.overlapChunkChars ?? 200,
+  ])
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : []
+}
+
+async function readEmbeddingReindexManifest(
+  projectPath: string,
+): Promise<EmbeddingReindexManifest | null> {
+  try {
+    const raw = await readFile(embeddingReindexManifestPath(projectPath))
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null
+    if (!parsed || typeof parsed !== "object" || parsed.version !== EMBEDDING_REINDEX_MANIFEST_VERSION) {
+      return null
+    }
+    if (typeof parsed.fingerprint !== "string" || !parsed.fingerprint) return null
+    return {
+      version: EMBEDDING_REINDEX_MANIFEST_VERSION,
+      fingerprint: parsed.fingerprint,
+      startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : "",
+      done: stringArray(parsed.done),
+      empty: stringArray(parsed.empty),
+      pending: stringArray(parsed.pending),
+    }
+  } catch {
+    return null
+  }
+}
+
+async function writeEmbeddingReindexManifest(
+  projectPath: string,
+  manifest: EmbeddingReindexManifest,
+): Promise<void> {
+  await writeFileAtomic(
+    embeddingReindexManifestPath(projectPath),
+    JSON.stringify(manifest, null, 2),
+  )
+}
+
+async function deleteEmbeddingReindexManifestBestEffort(projectPath: string): Promise<void> {
+  try {
+    await deleteFile(embeddingReindexManifestPath(projectPath))
+  } catch (err) {
+    console.warn(
+      `[Embedding] Failed to remove embedding re-index checkpoint: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+}
+
+/**
+ * Pending page count of an interrupted forced rebuild, for Settings →
+ * Embedding. Returns null when no checkpoint exists or it belongs to a
+ * different embedding configuration.
+ */
+export async function getEmbeddingReindexResumeInfo(
+  projectPath: string,
+  cfg: EmbeddingConfig,
+): Promise<EmbeddingReindexResumeInfo | null> {
+  const manifest = await readEmbeddingReindexManifest(projectPath)
+  if (!manifest || manifest.fingerprint !== embeddingReindexFingerprint(cfg)) return null
+  if (manifest.pending.length === 0) return null
+  return {
+    pending: manifest.pending.length,
+    total: manifest.done.length + manifest.empty.length + manifest.pending.length,
+    startedAt: manifest.startedAt,
+  }
+}
+
 /**
  * Embed every wiki content page that isn't already indexed (or re-embed
  * all when `force === true`). Driven from Settings → Embedding or on
@@ -634,10 +755,92 @@ export async function embedAllPages(
       return 0
     }
 
-    const preparedPages: PreparedPageEmbedding[] = []
+    // Forced rebuild. Never clear the whole chunk table up front: replacing
+    // each page's vectors individually and checkpointing progress in a
+    // manifest means a transient failure (e.g. HTTP 429) or a killed app
+    // resumes from the pages that are still pending instead of restarting
+    // a multi-thousand-page rebuild from scratch.
+    const fingerprint = embeddingReindexFingerprint(cfg)
+    const currentIds = new Set(mdFiles.map((f) => f.id))
+    const fileById = new Map<string, { id: string; path: string }>()
+    for (const file of mdFiles) fileById.set(file.id, file)
+
+    let manifest: EmbeddingReindexManifest
+    const stored = await readEmbeddingReindexManifest(pp)
+    if (stored && stored.fingerprint === fingerprint) {
+      const done = stored.done.filter((id) => currentIds.has(id))
+      const doneSet = new Set(done)
+      const empty = stored.empty.filter((id) => currentIds.has(id) && !doneSet.has(id))
+      const emptySet = new Set(empty)
+      const pending = mdFiles
+        .map((f) => f.id)
+        .filter((id) => !doneSet.has(id) && !emptySet.has(id))
+      manifest = {
+        version: EMBEDDING_REINDEX_MANIFEST_VERSION,
+        fingerprint,
+        startedAt: stored.startedAt || new Date().toISOString(),
+        done,
+        empty,
+        pending,
+      }
+      console.log(
+        `[Embedding] Resuming re-index: ${done.length + empty.length} page(s) already done, ${pending.length} pending`,
+      )
+    } else {
+      manifest = {
+        version: EMBEDDING_REINDEX_MANIFEST_VERSION,
+        fingerprint,
+        startedAt: new Date().toISOString(),
+        done: [],
+        empty: [],
+        pending: mdFiles.map((f) => f.id),
+      }
+    }
+
+    try {
+      await writeEmbeddingReindexManifest(pp, manifest)
+    } catch (err) {
+      throwEmbeddingReindexError(
+        pp,
+        `Could not write the embedding re-index checkpoint (${err instanceof Error ? err.message : String(err)}). Existing index was left unchanged.`,
+      )
+    }
+
+    const pendingFiles = manifest.pending
+      .map((id) => fileById.get(id))
+      .filter((file): file is { id: string; path: string } => Boolean(file))
+    const total = mdFiles.length
     const failures: string[] = []
-    let attempted = 0
-    await parallelForEach(mdFiles, cfg.concurrency, async (file) => {
+    let written = 0
+    let dirtyPages = 0
+    let lastSaveAt = Date.now()
+    let saveChain: Promise<boolean> = Promise.resolve(true)
+
+    const persistManifest = (): Promise<boolean> => {
+      saveChain = saveChain.then(async () => {
+        try {
+          await writeEmbeddingReindexManifest(pp, manifest)
+          dirtyPages = 0
+          lastSaveAt = Date.now()
+          return true
+        } catch (err) {
+          console.warn(
+            `[Embedding] Failed to save embedding re-index checkpoint: ${err instanceof Error ? err.message : String(err)}`,
+          )
+          return false
+        }
+      })
+      return saveChain
+    }
+
+    setEmbeddingReindexState({
+      kind: "running",
+      projectPath: pp,
+      done: manifest.done.length + manifest.empty.length,
+      total,
+    })
+
+    await parallelForEach(pendingFiles, cfg.concurrency, async (file) => {
       try {
         const content = await readFile(file.path)
         const title = extractEmbeddingTitle(content, file.id)
@@ -656,43 +859,56 @@ export async function embedAllPages(
               `${file.id}: ${prepared.page.failedChunks} of ${prepared.page.chunkCount} chunks failed to embed${reason ? ` (${reason})` : ""}`,
             )
           } else {
-            preparedPages.push(prepared.page)
+            // A failure here leaves the page's previous vectors untouched:
+            // vector_upsert_chunks replaces a page atomically, so a failed
+            // chunk or write never loses what was already indexed.
+            await scheduleVectorWrite(() => vectorUpsertPageChunks(pp, file.id, prepared.page.rows))
+            manifest.done.push(file.id)
+            manifest.pending = manifest.pending.filter((id) => id !== file.id)
+            written++
+            console.log(
+              `[Embedding] Rebuilt "${file.id}": ${prepared.page.rows.length}/${prepared.page.chunkCount} chunks (${prepared.page.failedChunks} skipped)`,
+            )
           }
+        } else if (prepared.status === "empty") {
+          manifest.empty.push(file.id)
+          manifest.pending = manifest.pending.filter((id) => id !== file.id)
         } else if (prepared.status === "failed") {
           failures.push(`${file.id}: ${prepared.reason}`)
         }
       } catch (err) {
         failures.push(`${file.id}: ${err instanceof Error ? err.message : String(err)}`)
       }
-      attempted++
+      const done = manifest.done.length + manifest.empty.length
       setEmbeddingReindexState({
         kind: "running",
         projectPath: pp,
-        done: attempted,
-        total: mdFiles.length,
+        done,
+        total,
       })
-      if (onProgress) onProgress(attempted, mdFiles.length)
+      if (onProgress) onProgress(done, total)
+      dirtyPages++
+      if (
+        dirtyPages >= REINDEX_MANIFEST_SAVE_PAGE_INTERVAL
+        || Date.now() - lastSaveAt >= REINDEX_MANIFEST_SAVE_INTERVAL_MS
+      ) {
+        await persistManifest()
+      }
     })
+    await saveChain
 
     if (failures.length > 0) {
-      let updated = 0
-      for (const page of preparedPages) {
-        try {
-          await vectorUpsertPageChunks(pp, page.pageId, page.rows)
-          updated++
-        } catch (err) {
-          failures.push(
-            `${page.pageId}: ${err instanceof Error ? err.message : String(err)}`,
-          )
-        }
-      }
-      if (updated > 0) await optimizeChunkVectorTableBestEffort(pp)
-      const error = `${failures.length} of ${mdFiles.length} pages could not be embedded (${failures[0]}). ${updated} successful page(s) were updated; failed pages kept their previous vectors and can be retried.`
+      const saved = await persistManifest()
+      if (written > 0) await optimizeChunkVectorTableBestEffort(pp)
+      const resumeHint = saved
+        ? "progress was saved; re-index again to retry only the failed pages"
+        : "the progress checkpoint could not be saved, so re-indexing will restart from scratch"
+      const error = `${failures.length} of ${total} pages could not be embedded (${failures[0]}). ${written} successful page(s) were updated; failed pages kept their previous vectors and can be retried; ${resumeHint}.`
       setEmbeddingReindexState({ kind: "error", projectPath: pp, message: error })
       throw new Error(error)
     }
 
-    if (preparedPages.length === 0) {
+    if (manifest.done.length === 0) {
       const existingChunks = await vectorCountChunks(pp).catch(() => 0)
       if (existingChunks > 0) {
         throwEmbeddingReindexError(
@@ -702,24 +918,27 @@ export async function embedAllPages(
       }
     }
 
-    await clearChunkVectorTable(pp)
-
-    let written = 0
-    for (const page of preparedPages) {
+    // Drop vectors for pages whose Markdown has no chunks and for pages
+    // that disappeared from the wiki tree since they were indexed.
+    const idsToDelete = new Set<string>(manifest.empty)
+    try {
+      const indexedPages = await vectorListChunkPages(pp)
+      for (const id of indexedPages) {
+        if (!currentIds.has(id)) idsToDelete.add(id)
+      }
+    } catch (err) {
+      console.warn(
+        `[Embedding] Could not list indexed pages for stale-vector cleanup: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    for (const id of idsToDelete) {
       try {
-        // The table was just cleared, so no legacy basename rows remain.
-        await vectorUpsertChunks(pp, page.pageId, page.rows)
+        await vectorDeletePage(pp, id)
       } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err)
-        throwEmbeddingReindexError(
-          pp,
-          `Rebuild write failed after clearing existing chunks (${page.pageId}: ${reason}). The rebuilt index may be incomplete; run re-index again after fixing the error.`,
+        console.warn(
+          `[Embedding] Failed to remove vectors for "${id}": ${err instanceof Error ? err.message : String(err)}`,
         )
       }
-      written++
-      console.log(
-        `[Embedding] Rebuilt "${page.pageId}": ${page.rows.length}/${page.chunkCount} chunks (${page.failedChunks} skipped)`,
-      )
     }
 
     if (written > 0) {
@@ -729,6 +948,7 @@ export async function embedAllPages(
     // even when every readable content page was empty and no v2 rows were
     // written. Keep this outside the `written > 0` optimization guard.
     await dropLegacyVectorTableBestEffort(pp)
+    await deleteEmbeddingReindexManifestBestEffort(pp)
 
     setEmbeddingReindexState({ kind: "done", projectPath: pp, count: written })
     return written

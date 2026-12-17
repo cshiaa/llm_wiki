@@ -665,6 +665,8 @@
         "reindexing": "Indicizzazione {{done}}/{{total}}…",
         "reindexDone": "Indicizzate {{count}} pagine.",
         "reindexError": "Reindicizzazione non riuscita: {{message}}",
+        "reindexRetryPending": "Riprova le pagine non riuscite ({{count}})",
+        "reindexResumeHint": "La ricostruzione precedente si è fermata dopo {{done}}/{{total}} pagine; riprova solo le {{pending}} pagine rimanenti.",
         "legacyPromptTitle": "Rilevato indice per pagina del vecchio formato",
         "legacyPromptBody": "Il tuo progetto ha {{count}} voci nel vecchio archivio vettoriale per pagina. Il nuovo indice per chunk offre un recupero migliore, ma richiede una reindicizzazione una tantum. Esegui \"Reindicizza tutte le pagine\" per aggiornarlo.",
         "dropLegacy": "Elimina il vecchio indice",

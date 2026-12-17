@@ -665,6 +665,8 @@
         "reindexing": "Indexing {{done}}/{{total}}…",
         "reindexDone": "Indexed {{count}} pages.",
         "reindexError": "Re-index failed: {{message}}",
+        "reindexRetryPending": "Retry failed pages ({{count}})",
+        "reindexResumeHint": "Previous rebuild stopped after {{done}}/{{total}} pages; this retries only the {{pending}} remaining pages.",
         "legacyPromptTitle": "Legacy per-page index detected",
         "legacyPromptBody": "Your project has {{count}} entries in the old per-page vector store. The new per-chunk index gives better retrieval but needs a one-time re-embed. Run \"Re-index all pages\" to upgrade.",
         "dropLegacy": "Drop legacy index",

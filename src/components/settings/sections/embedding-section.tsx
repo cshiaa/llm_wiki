@@ -11,6 +11,7 @@ import {
   getEmbeddingCount,
   getLastEmbeddingError,
   getEmbeddingReindexState,
+  getEmbeddingReindexResumeInfo,
   legacyVectorRowCount,
   subscribeEmbeddingReindexState,
 } from "@/lib/embedding"
@@ -86,6 +87,7 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
   const [chunkCount, setChunkCount] = useState<number | null>(null)
   const [legacyCount, setLegacyCount] = useState<number>(0)
   const [lastError, setLastError] = useState<string | null>(null)
+  const [resumeInfo, setResumeInfo] = useState<{ pending: number; total: number } | null>(null)
   const sharedReindex = useSyncExternalStore(
     subscribeEmbeddingReindexState,
     getEmbeddingReindexState,
@@ -102,17 +104,19 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
   const refreshStats = useCallback(async () => {
     if (!project) return
     try {
-      const [chunks, legacy] = await Promise.all([
+      const [chunks, legacy, resume] = await Promise.all([
         getEmbeddingCount(project.path),
         legacyVectorRowCount(project.path),
+        getEmbeddingReindexResumeInfo(project.path, embeddingConfig),
       ])
       setChunkCount(chunks)
       setLegacyCount(legacy)
+      setResumeInfo(resume ? { pending: resume.pending, total: resume.total } : null)
     } catch {
       setChunkCount(null)
     }
     setLastError(getLastEmbeddingError())
-  }, [project])
+  }, [project, embeddingConfig])
 
   useEffect(() => {
     void refreshStats()
@@ -437,7 +441,11 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
                       done: reindex.done,
                       total: reindex.total,
                     })
-                  : t("settings.sections.embedding.reindexAll")}
+                  : resumeInfo && resumeInfo.pending > 0
+                    ? t("settings.sections.embedding.reindexRetryPending", {
+                        count: resumeInfo.pending,
+                      })
+                    : t("settings.sections.embedding.reindexAll")}
               </Button>
 
               {legacyCount > 0 && (
@@ -451,6 +459,16 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
                 </Button>
               )}
             </div>
+
+            {resumeInfo && resumeInfo.pending > 0 && reindex.kind !== "running" && (
+              <p className="text-xs text-muted-foreground">
+                {t("settings.sections.embedding.reindexResumeHint", {
+                  done: resumeInfo.total - resumeInfo.pending,
+                  total: resumeInfo.total,
+                  pending: resumeInfo.pending,
+                })}
+              </p>
+            )}
 
             {reindex.kind === "done" && (
               <p className="text-xs text-muted-foreground">
