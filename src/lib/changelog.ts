@@ -28,6 +28,20 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.6.15",
+    date: "2026-12-17",
+    highlights: {
+      en: [
+        "Embedding requests now recognize HTTP 429 rate limits and retry with backoff, honoring Retry-After headers and sharing a cooldown across all embedding requests.",
+        "Re-indexing now keeps a per-page checkpoint, so an interrupted rebuild resumes with only the failed or pending pages instead of starting over.",
+      ],
+      zh: [
+        "嵌入请求遇到 HTTP 429 限流时自动退避重试，遵循 Retry-After 响应头，并在所有嵌入请求间共享冷却时间。",
+        "重新索引新增逐页检查点：重建中断后再次触发只重试失败或未完成的页面，无需从头开始。",
+      ],
+    },
+  },
+  {
     version: "0.6.14",
     date: "2026-12-16",
     highlights: {
