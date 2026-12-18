@@ -28,6 +28,20 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.6.15-beta.2",
+    date: "2026-12-18",
+    highlights: {
+      en: [
+        "Every file now has a History button at the top right that opens a slide-out version panel, comparing the current content against the chosen version and letting you restore older versions.",
+        "Version history now records whether a change came from you or from an automated system write, and existing history is migrated to the new storage key.",
+      ],
+      zh: [
+        "文件右上角新增历史按钮，可从右侧滑出历史版本面板，默认对比当前版本与上一版本，并可恢复历史内容。",
+        "历史版本会记录改动来自手动编辑还是系统自动写入，并兼容迁移旧版历史记录。",
+      ],
+    },
+  },
+  {
     version: "0.6.15-beta.1",
     date: "2026-12-18",
     highlights: {
