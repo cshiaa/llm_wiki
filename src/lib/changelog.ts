@@ -28,6 +28,20 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.6.16",
+    date: "2026-12-18",
+    highlights: {
+      en: [
+        "Re-indexing a wiki after switching to an embedding model with a different vector dimension now automatically rebuilds the incompatible vector table and resets the checkpoint instead of failing every page.",
+        "Embedding re-index progress now shows the number of failed pages and the latest failure reason while it is still running.",
+      ],
+      zh: [
+        "切换嵌入模型导致向量维度变化时，重新索引全部页面现在会自动重建不兼容的向量表并重置检查点，不再每一页都写入失败。",
+        "重新索引进行中会实时显示失败页数与最近一次失败原因，不再只是停在 0/N。",
+      ],
+    },
+  },
+  {
     version: "0.6.15",
     date: "2026-12-17",
     highlights: {
