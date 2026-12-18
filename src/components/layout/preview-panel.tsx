@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef } from "react"
+import { useEffect, useCallback, useRef, useState } from "react"
 import { ArrowLeft, ArrowRight, X } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { useWikiStore } from "@/stores/wiki-store"
@@ -21,6 +21,9 @@ export function PreviewPanel() {
   const navigatePreviewBack = useWikiStore((s) => s.navigatePreviewBack)
   const navigatePreviewForward = useWikiStore((s) => s.navigatePreviewForward)
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Bumped after a historical version is restored so the editor remounts with
+  // the restored content instead of keeping its stale local draft.
+  const [restoreVersion, setRestoreVersion] = useState(0)
   // Snapshot of what was most recently loaded from disk. Milkdown re-emits
   // `markdownUpdated` on initial parse (before the user types anything),
   // which used to trigger an auto-save that could write back a placeholder
@@ -69,12 +72,24 @@ export function PreviewPanel() {
   }, [selectedFile, previewContentPath, externalPreview, setFileContent])
 
   const writeNow = useCallback((path: string, markdown: string, syncStore = false) => {
-    writeFile(path, markdown)
+    writeFile(path, markdown, { actor: "human", tool: "editor.save" })
       .then(() => {
         lastLoadedRef.current = markdown
         if (syncStore) setFileContent(markdown)
       })
       .catch((err) => console.error("Failed to save:", err))
+  }, [setFileContent])
+
+  const handleRestored = useCallback((content: string) => {
+    // A pending debounced save would overwrite the restored file with the old
+    // draft, so cancel it and treat the restored content as the saved baseline.
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    lastLoadedRef.current = content
+    setFileContent(content)
+    setRestoreVersion((version) => version + 1)
   }, [setFileContent])
 
   const handleSave = useCallback(
@@ -142,16 +157,18 @@ export function PreviewPanel() {
           />
         ) : category === "markdown" ? (
           <WikiEditor
-            key={selectedFile}
+            key={`${selectedFile}:${restoreVersion}`}
             content={fileContent}
             onSave={handleSave}
             filePath={selectedFile}
+            onRestored={handleRestored}
           />
         ) : (
           <FilePreview
-            key={selectedFile}
+            key={`${selectedFile}:${restoreVersion}`}
             filePath={selectedFile}
             textContent={fileContent}
+            onRestored={handleRestored}
           />
         )}
       </div>

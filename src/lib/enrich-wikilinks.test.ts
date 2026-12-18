@@ -141,6 +141,7 @@ describe("enrichWithWikilinks — JSON-based substitution", () => {
     expect(mockWriteFile).toHaveBeenCalledWith(
       "/p/wiki/f.md",
       "Transformer and [[注意力]] are related.",
+      { actor: "system", tool: "enrich_wikilinks.write_page" },
     )
   })
 
@@ -160,6 +161,7 @@ describe("enrichWithWikilinks — JSON-based substitution", () => {
     expect(mockWriteFile).toHaveBeenCalledWith(
       "/p/wiki/f.md",
       "[[Transformer]] architecture.",
+      { actor: "system", tool: "enrich_wikilinks.write_page" },
     )
   })
 

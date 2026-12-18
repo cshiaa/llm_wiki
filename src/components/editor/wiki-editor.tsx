@@ -6,6 +6,7 @@ import { FrontmatterPanel } from "@/components/editor/frontmatter-panel"
 import { WikiReader } from "@/components/editor/wiki-reader"
 import { useWikiStore } from "@/stores/wiki-store"
 import { PageLinksPanel } from "@/components/editor/page-links-panel"
+import { FileHistoryButton } from "@/components/editor/file-history-panel"
 import { useTranslation } from "react-i18next"
 import { buildWordDiff, findDomTextSelection, findUniqueTextSelection, normalizeEditableMarkdown, normalizeSelectionReplacement } from "@/lib/selection-edit"
 import { applyTextSelectionEdit, readFile } from "@/commands/fs"
@@ -35,6 +36,9 @@ interface WikiEditorProps {
   /** Absolute path of the file, threaded to WikiReader so relative
    *  image references resolve against the file's own directory. */
   filePath?: string
+  /** Called after a historical version was restored, so the parent can
+   *  refresh its saved-content baseline and remount the editor. */
+  onRestored?: (content: string) => void
 }
 
 // Selection actions update the parent editor state. Keeping the rendered body
@@ -43,7 +47,7 @@ interface WikiEditorProps {
 const StableWikiReader = memo(WikiReader)
 const StableFrontmatterPanel = memo(FrontmatterPanel)
 
-export function WikiEditor({ content, onSave, filePath }: WikiEditorProps) {
+export function WikiEditor({ content, onSave, filePath, onRestored }: WikiEditorProps) {
   const { t } = useTranslation()
   // Default to read mode (ReactMarkdown render). Edit mode is a raw Markdown
   // textarea so metadata/frontmatter can be edited without a WYSIWYG serializer
@@ -339,6 +343,13 @@ export function WikiEditor({ content, onSave, filePath }: WikiEditorProps) {
             <Link2 className="h-3.5 w-3.5" />
             {t("editor.pageLinks.button")}
           </button>
+        )}
+        {filePath && (
+          <FileHistoryButton
+            filePath={filePath}
+            currentContent={mode === "edit" ? draftMarkdown : content}
+            onRestored={onRestored}
+          />
         )}
         <button
           type="button"

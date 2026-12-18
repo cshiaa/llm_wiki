@@ -55,6 +55,38 @@ impl FileHistorySettings {
     }
 }
 
+/// Provenance supplied by the writing caller. Background pipelines (ingest,
+/// lint fixes, dedup, ...) are not user edits, so they must not be recorded as
+/// the manual UI save path.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteOrigin {
+    pub actor: String,
+    pub tool: String,
+}
+
+/// Resolve an optional caller-supplied origin into (author, tool) values that
+/// `record_file_version` stores. Unknown actors fall back to `human` so a
+/// malformed payload cannot invent a new attribution class.
+pub fn resolve_write_origin(origin: Option<WriteOrigin>, default_tool: &str) -> (String, String) {
+    match origin {
+        Some(origin) => {
+            let actor = match origin.actor.as_str() {
+                "human" | "agent" | "system" | "baseline" => origin.actor,
+                _ => "human".to_string(),
+            };
+            let trimmed = origin.tool.trim();
+            let tool = if trimmed.is_empty() {
+                default_tool.to_string()
+            } else {
+                trimmed.chars().take(120).collect()
+            };
+            (actor, tool)
+        }
+        None => ("human".to_string(), default_tool.to_string()),
+    }
+}
+
 fn history_settings_path(root: &Path) -> PathBuf {
     root.join(".llm-wiki/history-settings.json")
 }
@@ -109,15 +141,27 @@ fn project_root_for(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn history_path(root: &Path, path: &Path) -> PathBuf {
-    let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
-    // Fixed FNV-1a keeps history addresses stable across Rust/toolchain upgrades.
+fn fnv1a_hex(relative: &str) -> String {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in relative.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    let key = format!("{hash:016x}");
+    format!("{hash:016x}")
+}
+
+fn history_path(root: &Path, path: &Path) -> PathBuf {
+    // Canonicalize before computing the relative key so mixed separators or
+    // casing differences (`wiki/page.md` vs `wiki\page.md`) map to one store.
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let relative = canonical_path
+        .strip_prefix(&canonical_root)
+        .unwrap_or(&canonical_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    // Fixed FNV-1a keeps history addresses stable across Rust/toolchain upgrades.
+    let key = fnv1a_hex(&relative);
     root.join(".llm-wiki/history").join(format!("{key}.json"))
 }
 
@@ -125,9 +169,41 @@ fn history_dir(root: &Path) -> PathBuf {
     root.join(".llm-wiki/history")
 }
 
+/// Store keys written before separator normalization hashed the un-normalized
+/// relative path: the raw path when recording, the canonical path (native
+/// separators) when listing/restoring. Read them so existing history survives.
+fn legacy_history_keys(root: &Path, path: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Ok(relative) = path.strip_prefix(root) {
+        keys.push(fnv1a_hex(&relative.to_string_lossy()));
+    }
+    if let (Ok(canonical_root), Ok(canonical_path)) = (root.canonicalize(), path.canonicalize()) {
+        if let Ok(relative) = canonical_path.strip_prefix(&canonical_root) {
+            keys.push(fnv1a_hex(&relative.to_string_lossy()));
+        }
+    }
+    keys
+}
+
 fn checked_history_file(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let store_path = history_path(root, path);
     validate_optional_regular_file(&store_path, "History file")?;
+    if store_path.exists() {
+        return Ok(store_path);
+    }
+    // Older builds stored visible history under a separator-dependent key on
+    // Windows. Move such a store to the normalized key on first access.
+    for key in legacy_history_keys(root, path) {
+        let legacy = history_dir(root).join(format!("{key}.json"));
+        if legacy == store_path || !legacy.exists() {
+            continue;
+        }
+        validate_optional_regular_file(&legacy, "History file")?;
+        if fs::rename(&legacy, &store_path).is_ok() {
+            return Ok(store_path);
+        }
+        return Ok(legacy);
+    }
     Ok(store_path)
 }
 
@@ -875,6 +951,86 @@ mod tests {
         .unwrap();
         assert_eq!(entries.len(), 10);
         assert_eq!(entries[0].content, "version 14");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn history_path_normalizes_separator_and_canonical_form() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-history-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join(".llm-wiki/history")).unwrap();
+        fs::create_dir_all(root.join("wiki")).unwrap();
+        let file = root.join("wiki").join("page.md");
+        fs::write(&file, "x").unwrap();
+        let mixed = root.join("wiki/page.md");
+        let canonical_root = root.canonicalize().unwrap();
+        let canonical_file = file.canonicalize().unwrap();
+
+        // The store file name is the path hash; the directory prefix may differ
+        // only by the Windows `\\?\` canonical form.
+        assert_eq!(
+            history_path(&root, &file).file_name(),
+            history_path(&root, &mixed).file_name()
+        );
+        assert_eq!(
+            history_path(&root, &file).file_name(),
+            history_path(&canonical_root, &canonical_file).file_name()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_write_origin_guards_actor_and_tool() {
+        assert_eq!(
+            resolve_write_origin(None, "ui.write_file"),
+            ("human".to_string(), "ui.write_file".to_string())
+        );
+        assert_eq!(
+            resolve_write_origin(
+                Some(WriteOrigin {
+                    actor: "system".into(),
+                    tool: " ingest.write_page ".into(),
+                }),
+                "ui.write_file",
+            ),
+            ("system".to_string(), "ingest.write_page".to_string())
+        );
+        assert_eq!(
+            resolve_write_origin(
+                Some(WriteOrigin {
+                    actor: "root".into(),
+                    tool: "   ".into(),
+                }),
+                "ui.write_file",
+            ),
+            ("human".to_string(), "ui.write_file".to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn migrates_legacy_separator_dependent_store_key() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-history-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join(".llm-wiki/history")).unwrap();
+        fs::create_dir_all(root.join("wiki")).unwrap();
+        let file = root.join("wiki").join("page.md");
+        fs::write(&file, "current").unwrap();
+
+        let canonical_root = root.canonicalize().unwrap();
+        let canonical_file = file.canonicalize().unwrap();
+        let legacy_relative = canonical_file
+            .strip_prefix(&canonical_root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let legacy = history_dir(&root).join(format!("{}.json", fnv1a_hex(&legacy_relative)));
+        let normalized = history_path(&root, &file);
+        assert_ne!(legacy, normalized);
+        fs::write(&legacy, "[]").unwrap();
+
+        let resolved = checked_history_file(&root, &file).unwrap();
+        assert_eq!(resolved.file_name(), normalized.file_name());
+        assert!(!legacy.exists());
+        assert!(normalized.exists());
         let _ = fs::remove_dir_all(root);
     }
 }

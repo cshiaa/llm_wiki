@@ -1240,7 +1240,12 @@ fn extract_odf_text(archive: &mut zip::ZipArchive<fs::File>) -> Result<String, S
 }
 
 #[tauri::command]
-pub async fn write_file(path: String, contents: String) -> Result<(), String> {
+pub async fn write_file(
+    path: String,
+    contents: String,
+    origin: Option<crate::commands::file_history::WriteOrigin>,
+) -> Result<(), String> {
+    let (actor, tool) = crate::commands::file_history::resolve_write_origin(origin, "ui.write_file");
     tauri::async_runtime::spawn_blocking(move || {
         run_guarded("write_file", || {
             require_absolute_path("write_file", &path)?;
@@ -1257,7 +1262,7 @@ pub async fn write_file(path: String, contents: String) -> Result<(), String> {
             );
             fs::write(&path, contents)
                 .map_err(|e| format!("Failed to write file '{}': {}", path, e))?;
-            crate::commands::file_history::record_file_version(p, "human", "ui.write_file");
+            crate::commands::file_history::record_file_version(p, &actor, &tool);
             file_sync::mark_app_write_path(p);
             Ok(())
         })
@@ -1293,7 +1298,13 @@ pub async fn write_file_base64(path: String, base64: String) -> Result<(), Strin
 }
 
 #[tauri::command]
-pub async fn write_file_atomic(path: String, contents: String) -> Result<(), String> {
+pub async fn write_file_atomic(
+    path: String,
+    contents: String,
+    origin: Option<crate::commands::file_history::WriteOrigin>,
+) -> Result<(), String> {
+    let (actor, tool) =
+        crate::commands::file_history::resolve_write_origin(origin, "ui.write_file_atomic");
     tauri::async_runtime::spawn_blocking(move || {
         run_guarded("write_file_atomic", || {
             require_absolute_path("write_file_atomic", &path)?;
@@ -1334,7 +1345,7 @@ pub async fn write_file_atomic(path: String, contents: String) -> Result<(), Str
                     e
                 )
             })?;
-            crate::commands::file_history::record_file_version(p, "human", "ui.write_file_atomic");
+            crate::commands::file_history::record_file_version(p, &actor, &tool);
             file_sync::mark_app_write_path(p);
             Ok(())
         })

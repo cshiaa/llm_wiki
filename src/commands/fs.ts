@@ -19,9 +19,18 @@ export async function readFile(
   })
 }
 
-export async function writeFile(path: string, contents: string): Promise<void> {
+export type WriteOriginActor = "human" | "agent" | "system"
+
+/** Provenance recorded with a file write so the history panel can tell a
+ *  manual save apart from a background pipeline rewriting the file. */
+export interface WriteOrigin {
+  actor: WriteOriginActor
+  tool: string
+}
+
+export async function writeFile(path: string, contents: string, origin?: WriteOrigin): Promise<void> {
   assertAbsoluteFsPath("writeFile", path)
-  return invoke<void>("write_file", { path, contents })
+  return invoke<void>("write_file", { path, contents, origin: origin ?? null })
 }
 
 export async function writeFileBase64(path: string, base64: string): Promise<void> {
@@ -29,9 +38,9 @@ export async function writeFileBase64(path: string, base64: string): Promise<voi
   return invoke<void>("write_file_base64", { path, base64 })
 }
 
-export async function writeFileAtomic(path: string, contents: string): Promise<void> {
+export async function writeFileAtomic(path: string, contents: string, origin?: WriteOrigin): Promise<void> {
   assertAbsoluteFsPath("writeFileAtomic", path)
-  return invoke<void>("write_file_atomic", { path, contents })
+  return invoke<void>("write_file_atomic", { path, contents, origin: origin ?? null })
 }
 
 /**

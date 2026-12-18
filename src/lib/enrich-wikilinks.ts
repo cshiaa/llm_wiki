@@ -109,7 +109,10 @@ export async function enrichWithWikilinks(
   const enriched = applyLinks(content, links)
   if (enriched === content) return
 
-  await writeFile(fp, enriched)
+  await writeFile(fp, enriched, {
+    actor: "system",
+    tool: "enrich_wikilinks.write_page",
+  })
   useWikiStore.getState().bumpDataVersion()
 }
 

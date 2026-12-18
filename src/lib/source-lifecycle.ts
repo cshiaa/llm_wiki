@@ -195,13 +195,19 @@ export async function migrateSourcePath(
   let newSummaryCreated = false
   try {
     for (const write of writes) {
-      await writeFile(write.path, write.migrated)
+      await writeFile(write.path, write.migrated, {
+        actor: "system",
+        tool: "source_lifecycle.migrate_source",
+      })
       completedWrites.push(write)
     }
     if (shouldMoveSummary) {
       const migratedSummary = writes.find((write) => write.path === oldSummaryPath)?.migrated
         ?? await readFile(oldSummaryPath)
-      await writeFile(newSummaryPath, migratedSummary)
+      await writeFile(newSummaryPath, migratedSummary, {
+        actor: "system",
+        tool: "source_lifecycle.migrate_source",
+      })
       newSummaryCreated = true
       await deleteFile(oldSummaryPath)
       summaryMoves.set(oldSummaryRel, newSummaryRel)
@@ -223,7 +229,10 @@ export async function migrateSourcePath(
     }
     for (const write of completedWrites.reverse()) {
       try {
-        await writeFile(write.path, write.original)
+        await writeFile(write.path, write.original, {
+          actor: "system",
+          tool: "source_lifecycle.migrate_source",
+        })
       } catch {
         // Best-effort rollback; preserve the original error.
       }
@@ -547,7 +556,10 @@ export async function deleteSourceFiles(
       pagesToDelete.push(file.path)
     } else {
       try {
-        await writeFile(file.path, writeSources(content, survivors))
+        await writeFile(file.path, writeSources(content, survivors), {
+          actor: "system",
+          tool: "source_lifecycle.update_sources",
+        })
         rewrittenSourcePages++
       } catch (err) {
         console.warn(`[source-lifecycle] failed to rewrite sources for ${file.path}:`, err)
@@ -654,7 +666,10 @@ export async function cleanupDeletedWikiPages(
 
     if (updated !== content) {
       try {
-        await writeFile(file.path, updated)
+        await writeFile(file.path, updated, {
+          actor: "system",
+          tool: "source_lifecycle.update_page",
+        })
       } catch (err) {
         console.warn(`[source-lifecycle] failed to rewrite ${file.path}:`, err)
       }
@@ -701,7 +716,10 @@ async function appendSourceDeleteLog(
     const subject = names.length === 1 ? names[0] : `${names.length} source files`
     const listed = names.length === 1 ? "" : `\n\nSources:\n${names.map((name) => `- ${name}`).join("\n")}`
     const logEntry = `\n## [${date}] ${detail.reason} | ${subject}\n\nDeleted ${names.length} source file${names.length === 1 ? "" : "s"} and ${detail.deletedWikiCount} wiki pages.${detail.keptWikiCount > 0 ? ` ${detail.keptWikiCount} shared pages kept (have other sources).` : ""}${listed}\n`
-    await writeFile(logPath, logContent.trimEnd() + logEntry)
+    await writeFile(logPath, logContent.trimEnd() + logEntry, {
+      actor: "system",
+      tool: "source_lifecycle.write_log",
+    })
   } catch (err) {
     console.warn("[source-lifecycle] failed to append delete log:", err)
   }

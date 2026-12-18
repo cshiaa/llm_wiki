@@ -56,6 +56,7 @@ describe("parsed source output", () => {
     expect(mocks.writeFileAtomic).toHaveBeenCalledWith(
       "/project/raw/parsed/nested/report.pdf.md",
       "# Parsed",
+      { actor: "system", tool: "ingest.write_parsed_output" },
     )
   })
 
@@ -77,6 +78,7 @@ describe("parsed source output", () => {
     expect(mocks.writeFileAtomic).toHaveBeenCalledWith(
       "/project/raw/parsed/new/report.pdf.md",
       "# Parsed",
+      { actor: "system", tool: "ingest.write_parsed_output" },
     )
     expect(mocks.deleteFile).toHaveBeenCalledWith("/project/raw/parsed/old/report.pdf.md")
   })

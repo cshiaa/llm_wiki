@@ -97,6 +97,9 @@ export async function ensureBrokenLinkStub(
     "Created by Wiki Lint as a placeholder for a missing wikilink target.",
     "",
   ].join("\n")
-  await writeFile(fullPath, content)
+  await writeFile(fullPath, content, {
+    actor: "system",
+    tool: "lint.write_page",
+  })
   return { fullPath, relativePath, created: true }
 }

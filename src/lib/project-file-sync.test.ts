@@ -341,6 +341,7 @@ describe("project file sync", () => {
     expect(mocks.writeFile).toHaveBeenCalledWith(
       "/tmp/a/wiki/topic.md",
       expect.stringContaining('sources: ["new/report.md"]'),
+      { actor: "system", tool: "source_lifecycle.migrate_source" },
     )
     expect(mocks.moveIngestCacheEntry).toHaveBeenCalledWith(
       "/tmp/a",
@@ -763,6 +764,7 @@ describe("project file sync", () => {
       expect(mocks.writeFile).toHaveBeenCalledWith(
         "/tmp/a/wiki/concepts/mind.md",
         expect.stringContaining('sources: ["other.md"]'),
+        { actor: "system", tool: "source_lifecycle.update_sources" },
       )
     })
   })

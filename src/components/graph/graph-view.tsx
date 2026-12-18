@@ -1727,6 +1727,7 @@ function GraphPreviewPanel({
 }) {
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastSavedRef = useRef(preview.content)
+  const [restoreVersion, setRestoreVersion] = useState(0)
   const category = getFileCategory(preview.path)
 
   useEffect(() => {
@@ -1740,13 +1741,23 @@ function GraphPreviewPanel({
   }, [])
 
   const writeNow = useCallback((markdown: string) => {
-    writeFile(preview.path, markdown)
+    writeFile(preview.path, markdown, { actor: "human", tool: "editor.save" })
       .then(() => {
         lastSavedRef.current = markdown
         onContentChange(markdown)
       })
       .catch((err) => console.error("Failed to save graph preview:", err))
   }, [onContentChange, preview.path])
+
+  const handleRestored = useCallback((content: string) => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    lastSavedRef.current = content
+    setRestoreVersion((version) => version + 1)
+    onContentChange(content)
+  }, [onContentChange])
 
   const handleSave = useCallback((markdown: string, options?: { immediate?: boolean }) => {
     if (markdown === lastSavedRef.current) return
@@ -1778,16 +1789,18 @@ function GraphPreviewPanel({
       <div className="min-w-0 flex-1 overflow-auto">
         {category === "markdown" ? (
           <WikiEditor
-            key={preview.path}
+            key={`${preview.path}:${restoreVersion}`}
             content={preview.content}
             onSave={handleSave}
             filePath={preview.path}
+            onRestored={handleRestored}
           />
         ) : (
           <FilePreview
-            key={preview.path}
+            key={`${preview.path}:${restoreVersion}`}
             filePath={preview.path}
             textContent={preview.content}
+            onRestored={handleRestored}
           />
         )}
       </div>

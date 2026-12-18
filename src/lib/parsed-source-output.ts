@@ -63,7 +63,10 @@ export async function persistParsedMarkdown(
   if (!outputPath) return null
   const parent = outputPath.slice(0, outputPath.lastIndexOf("/"))
   await createDirectory(parent)
-  await writeFileAtomic(outputPath, markdown)
+  await writeFileAtomic(outputPath, markdown, {
+    actor: "system",
+    tool: "ingest.write_parsed_output",
+  })
   return outputPath
 }
 
@@ -97,7 +100,10 @@ export async function moveParsedMarkdown(
     return
   }
   await createDirectory(newOutputPath.slice(0, newOutputPath.lastIndexOf("/")))
-  await writeFileAtomic(newOutputPath, markdown)
+  await writeFileAtomic(newOutputPath, markdown, {
+    actor: "system",
+    tool: "ingest.write_parsed_output",
+  })
   try {
     await deleteFile(oldOutputPath)
   } catch {

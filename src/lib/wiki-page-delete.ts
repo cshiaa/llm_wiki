@@ -274,7 +274,10 @@ export async function cascadeDeleteWikiPagesWithRefs(
 
     if (updated !== content) {
       try {
-        await writeFile(file.path, updated)
+        await writeFile(file.path, updated, {
+          actor: "system",
+          tool: "wiki_page_delete.write_page",
+        })
         result.rewrittenFiles++
       } catch (err) {
         console.warn(`[wiki-delete] failed to rewrite ${file.path}:`, err)

@@ -85,6 +85,7 @@ describe("ensureBrokenLinkStub", () => {
     expect(fsMocks.writeFile).toHaveBeenCalledWith(
       "/project/wiki/queries/foo-bar.md",
       expect.stringContaining("type: query\ntitle: \"Foo Bar\""),
+      { actor: "system", tool: "lint.write_page" },
     )
   })
 
@@ -96,6 +97,7 @@ describe("ensureBrokenLinkStub", () => {
     expect(fsMocks.writeFile).toHaveBeenCalledWith(
       "/project/wiki/concepts/clash-detection.md",
       expect.stringContaining("type: concept\ntitle: \"Clash Detection\""),
+      { actor: "system", tool: "lint.write_page" },
     )
   })
 
@@ -107,6 +109,7 @@ describe("ensureBrokenLinkStub", () => {
     expect(fsMocks.writeFile).toHaveBeenCalledWith(
       "/project/wiki/standards/release-gate.md",
       expect.stringContaining("type: standard\ntitle: \"Release Gate\""),
+      { actor: "system", tool: "lint.write_page" },
     )
   })
 

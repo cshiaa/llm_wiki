@@ -452,11 +452,17 @@ export async function executeMerge(
   }
 
   // 3. Write canonical
-  await writeFile(`${pp}/${result.canonicalPath}`, result.canonicalContent)
+  await writeFile(`${pp}/${result.canonicalPath}`, result.canonicalContent, {
+    actor: "system",
+    tool: "dedup.write_page",
+  })
 
   // 4. Apply rewrites
   for (const r of result.rewrites) {
-    await writeFile(`${pp}/${r.path}`, r.newContent)
+    await writeFile(`${pp}/${r.path}`, r.newContent, {
+      actor: "system",
+      tool: "dedup.write_page",
+    })
   }
 
   // 5. Delete merged-away pages
@@ -478,7 +484,10 @@ export async function executeMerge(
     )
     const rewritten = rewriteIndexMd(indexEntry.content, removed)
     if (rewritten !== indexEntry.content) {
-      await writeFile(indexPath, rewritten)
+      await writeFile(indexPath, rewritten, {
+        actor: "system",
+        tool: "dedup.write_index",
+      })
     }
   }
 

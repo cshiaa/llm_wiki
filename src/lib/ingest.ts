@@ -1407,7 +1407,10 @@ async function autoIngestImpl(
     try {
       const logPath = `${pp}/wiki/log.md`
       const existingLog = await tryReadFile(logPath)
-      await writeFile(logPath, buildDeterministicIngestLog(existingLog, sourceIdentity))
+      await writeFile(logPath, buildDeterministicIngestLog(existingLog, sourceIdentity), {
+        actor: "system",
+        tool: "ingest.write_log",
+      })
       writtenPaths.push("wiki/log.md")
       onFileWritten?.("wiki/log.md")
     } catch (err) {
@@ -1444,7 +1447,10 @@ async function autoIngestImpl(
     const date = new Date().toISOString().slice(0, 10)
     const fallbackContent = buildFallbackSourceSummary(sourceIdentity, analysis, date)
     try {
-      await writeFile(sourceSummaryFullPath, fallbackContent)
+      await writeFile(sourceSummaryFullPath, fallbackContent, {
+        actor: "system",
+        tool: "ingest.write_source_summary",
+      })
       writtenPaths.push(sourceSummaryPath)
       onFileWritten?.(sourceSummaryPath)
     } catch {
@@ -1727,7 +1733,10 @@ async function updateWikiIndexDeterministically(
   }
   if (additions.length === 0) return false
 
-  await writeFile(indexPath, updateBoundedRecentIndexSection(index, additions))
+  await writeFile(indexPath, updateBoundedRecentIndexSection(index, additions), {
+    actor: "system",
+    tool: "ingest.write_index",
+  })
   return true
 }
 
@@ -1769,7 +1778,10 @@ async function updateWikiOverviewDeterministically(
   }
   const updated = updateBoundedOverviewRecentSection(overview, additions)
   if (updated === overview) return false
-  await writeFile(overviewPath, updated)
+  await writeFile(overviewPath, updated, {
+    actor: "system",
+    tool: "ingest.write_overview",
+  })
   return true
 }
 
@@ -1914,7 +1926,10 @@ async function migrateLegacySourceSummaryIfSafe(
   if (!legacyOnlyReferencesBasename) return
 
   try {
-    await writeFile(canonicalFullPath, canonicalizeSourcesField(legacyContent, sourceIdentity))
+    await writeFile(canonicalFullPath, canonicalizeSourcesField(legacyContent, sourceIdentity), {
+      actor: "system",
+      tool: "ingest.migrate_source_summary",
+    })
     await deleteFile(legacyFullPath)
   } catch (err) {
     console.warn(
@@ -1961,7 +1976,10 @@ async function migrateExactLegacySourceSummaryIfSafe(
     if (!referencesSameSource) continue
 
     try {
-      await writeFile(canonicalFullPath, canonicalizeSourcesField(legacyContent, sourceIdentity))
+      await writeFile(canonicalFullPath, canonicalizeSourcesField(legacyContent, sourceIdentity), {
+        actor: "system",
+        tool: "ingest.migrate_source_summary",
+      })
       await deleteFile(legacyFullPath)
       return true
     } catch (err) {
@@ -2238,7 +2256,10 @@ async function writeFileBlocks(
       if (isLogPath(relativePath)) {
         const existing = await tryReadFile(fullPath)
         const appended = existing ? `${existing}\n\n${content.trim()}` : content.trim()
-        await writeFile(fullPath, appended)
+        await writeFile(fullPath, appended, {
+          actor: "system",
+          tool: "ingest.write_log",
+        })
       } else if (
         isListingPath(relativePath)
       ) {
@@ -2246,7 +2267,10 @@ async function writeFileBlocks(
         // wholesale — their sources field is incidental and merging
         // wouldn't make semantic sense (they aren't source-derived
         // content pages).
-        await writeFile(fullPath, content)
+        await writeFile(fullPath, content, {
+          actor: "system",
+          tool: "ingest.write_index",
+        })
       } else {
         // Content pages (entities / concepts / queries / synthesis /
         // comparisons / sources summaries): if a page with this
@@ -2286,7 +2310,10 @@ async function writeFileBlocks(
         // The merge unions existing frontmatter arrays, so sanitize again to
         // remove legacy/generated paths that may already be stored on disk.
         const toWrite = canonicalizeSourcesField(merged, sourceFileName)
-        await writeFile(fullPath, toWrite)
+        await writeFile(fullPath, toWrite, {
+          actor: "system",
+          tool: "ingest.write_page",
+        })
       }
       writtenPaths.push(relativePath)
       if (relativePath === sourceSummaryPath) summaryWritten = true
@@ -3547,7 +3574,10 @@ async function injectImagesIntoSourceSummary(
         new RegExp(`\\n*${marker}[\\s\\S]*?${marker}\\n*`, "g"),
         "",
       )
-      await writeFile(sourceSummaryFullPath, stripped.trimEnd() + wrapped)
+      await writeFile(sourceSummaryFullPath, stripped.trimEnd() + wrapped, {
+        actor: "system",
+        tool: "ingest.write_source_summary",
+      })
     } else {
       // Page is missing — write a minimal stub so the user actually
       // sees the images in the file tree. Without this fallback, the
@@ -3570,7 +3600,10 @@ async function injectImagesIntoSourceSummary(
         `# Source: ${sourceIdentity}`,
         "",
       ].join("\n")
-      await writeFile(sourceSummaryFullPath, stubFrontmatter + wrapped)
+      await writeFile(sourceSummaryFullPath, stubFrontmatter + wrapped, {
+        actor: "system",
+        tool: "ingest.write_source_summary",
+      })
     }
     console.log(
       `[ingest:images] injected ${savedImages.length} image reference(s) into ${sourceSummaryPath}`,
@@ -3869,9 +3902,15 @@ async function executeIngestWritesImpl(
         const appended = existing
           ? `${existing}\n\n${content.trim()}`
           : content.trim()
-        await writeFile(fullPath, appended)
+        await writeFile(fullPath, appended, {
+          actor: "system",
+          tool: "ingest.write_log",
+        })
       } else {
-        await writeFile(fullPath, content)
+        await writeFile(fullPath, content, {
+          actor: "system",
+          tool: "ingest.write_page",
+        })
       }
       writtenPaths.push(fullPath)
       if (relativePath === activeSourceSummaryPath) summaryWritten = true

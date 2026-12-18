@@ -729,7 +729,10 @@ async function executeResearch(
       references,
     )
 
-    await writeFile(filePath, pageContent)
+    await writeFile(filePath, pageContent, {
+      actor: "system",
+      tool: "deep_research.write_report",
+    })
     const savedPath = filePath.slice(`${pp}/`.length)
 
     if (!updateTaskIfActive(pp, taskId, {

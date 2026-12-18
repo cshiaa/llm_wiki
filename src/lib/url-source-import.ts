@@ -188,7 +188,10 @@ export async function importSourceUrls(
       const body = new TextDecoder().decode(bytes)
       const fileName = urlSourceFileName(url, contentType, body)
       const path = await getUniqueDestPath(sourceRoot, fileName)
-      await writeFile(path, attachSourceUrl(url, contentType, body))
+      await writeFile(path, attachSourceUrl(url, contentType, body), {
+        actor: "system",
+        tool: "url_import.write_source",
+      })
       importedPaths.push(path)
       results.push({ url, path })
     } catch (error) {

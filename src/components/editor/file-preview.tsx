@@ -47,10 +47,21 @@ interface FilePreviewProps {
   textContent: string
 }
 
-export function FilePreview({ filePath, textContent }: FilePreviewProps) {
+export function FilePreview({
+  filePath,
+  textContent,
+  onRestored,
+}: FilePreviewProps & { onRestored?: (content: string) => void }) {
   return <div className="relative h-full min-h-0">
     <FilePreviewContent filePath={filePath} textContent={textContent} />
-    <FileHistoryButton filePath={filePath} currentContent={textContent} />
+    <div className="absolute right-3 top-3 z-20">
+      <FileHistoryButton
+        filePath={filePath}
+        currentContent={textContent}
+        onRestored={onRestored}
+        iconOnly
+      />
+    </div>
   </div>
 }
 

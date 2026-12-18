@@ -45,6 +45,7 @@ describe("fs command path guards", () => {
     expect(mocks.invoke).toHaveBeenCalledWith("write_file", {
       path: "/tmp/project/wiki/sources/page.md",
       contents: "content",
+      origin: null,
     })
   })
 
