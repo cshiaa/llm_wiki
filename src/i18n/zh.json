@@ -663,6 +663,7 @@
         "lastErrorHeading": "上次 embedding 错误",
         "reindexAll": "重新索引全部页面",
         "reindexing": "索引中 {{done}}/{{total}}…",
+        "reindexingFailed": "索引中 {{done}}/{{total}}，{{failed}} 页失败…",
         "reindexDone": "已索引 {{count}} 个页面。",
         "reindexError": "重新索引失败：{{message}}",
         "reindexRetryPending": "重试失败页（{{count}}）",

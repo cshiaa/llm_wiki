@@ -663,6 +663,7 @@
         "lastErrorHeading": "Last embedding error",
         "reindexAll": "Re-index all pages",
         "reindexing": "Indexing {{done}}/{{total}}…",
+        "reindexingFailed": "Indexing {{done}}/{{total}}, {{failed}} page(s) failed…",
         "reindexDone": "Indexed {{count}} pages.",
         "reindexError": "Re-index failed: {{message}}",
         "reindexRetryPending": "Retry failed pages ({{count}})",

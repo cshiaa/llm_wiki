@@ -437,10 +437,16 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
                 disabled={reindex.kind === "running" || !project}
               >
                 {reindex.kind === "running"
-                  ? t("settings.sections.embedding.reindexing", {
-                      done: reindex.done,
-                      total: reindex.total,
-                    })
+                  ? (reindex.failed ?? 0) > 0
+                    ? t("settings.sections.embedding.reindexingFailed", {
+                        done: reindex.done,
+                        total: reindex.total,
+                        failed: reindex.failed,
+                      })
+                    : t("settings.sections.embedding.reindexing", {
+                        done: reindex.done,
+                        total: reindex.total,
+                      })
                   : resumeInfo && resumeInfo.pending > 0
                     ? t("settings.sections.embedding.reindexRetryPending", {
                         count: resumeInfo.pending,
@@ -479,6 +485,12 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
             {reindex.kind === "error" && (
               <p className="text-xs text-destructive">
                 {t("settings.sections.embedding.reindexError", { message: reindex.message })}
+              </p>
+            )}
+
+            {reindex.kind === "running" && (reindex.failed ?? 0) > 0 && reindex.message && (
+              <p className="break-words text-xs text-destructive">
+                {reindex.message}
               </p>
             )}
 

@@ -40,6 +40,7 @@ import {
   dropLegacyVectorTable,
   getEmbeddingCount,
   getEmbeddingReindexResumeInfo,
+  getEmbeddingReindexState,
   removePageEmbedding,
   resetEmbeddingOptimizeAccountingForTests,
   extractEmbeddingTitle,
@@ -1651,6 +1652,106 @@ describe("embedAllPages", () => {
       expect.any(String),
     )
     expect(deleteFileMock).toHaveBeenCalledWith("/proj/.llm-wiki/embedding-reindex.json")
+  })
+
+  it("drops an index whose vector dimension differs from the current model and rebuilds from scratch", async () => {
+    listDirectoryMock.mockResolvedValueOnce(makeTree())
+    const storedManifest = {
+      version: 1,
+      fingerprint: JSON.stringify([cfg.model, cfg.endpoint, null, 1000, 200]),
+      startedAt: "2026-12-17T08:42:14.022Z",
+      done: ["rope"],
+      empty: [],
+      pending: ["sub/attention"],
+    }
+    readFileMock.mockImplementation(async (path: string) =>
+      path.endsWith("embedding-reindex.json")
+        ? JSON.stringify(storedManifest)
+        : "# Title\n\nBody.",
+    )
+    mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "vector_chunk_table_dim") return 1024
+      return undefined
+    })
+
+    const count = await embedAllPages("/proj", cfg, undefined, { clearExisting: true })
+
+    expect(count).toBe(2)
+    const commands = mockInvoke.mock.calls.map((call) => call[0])
+    const clearIndex = commands.indexOf("vector_clear_chunks")
+    expect(clearIndex).toBeGreaterThan(commands.indexOf("vector_chunk_table_dim"))
+    expect(clearIndex).toBeLessThan(commands.indexOf("vector_upsert_chunks"))
+    const upsertedPages = mockInvoke.mock.calls
+      .filter((call) => call[0] === "vector_upsert_chunks")
+      .map((call) => (call[1] as { pageId: string }).pageId)
+      .sort()
+    expect(upsertedPages).toEqual(["rope", "sub/attention"])
+
+    const resetManifestWrite = writeFileAtomicMock.mock.calls
+      .filter((call) => String(call[0]).endsWith("embedding-reindex.json"))
+      .map((call) => JSON.parse(String(call[1])) as { done: string[]; pending: string[] })
+      .find((saved) => saved.done.length === 0 && saved.pending.length === 2)
+    expect(resetManifestWrite).toBeTruthy()
+  })
+
+  it("keeps the chunk table and resumed checkpoint when the vector dimension matches", async () => {
+    listDirectoryMock.mockResolvedValueOnce(makeTree())
+    const storedManifest = {
+      version: 1,
+      fingerprint: JSON.stringify([cfg.model, cfg.endpoint, null, 1000, 200]),
+      startedAt: "2026-12-17T08:42:14.022Z",
+      done: ["rope"],
+      empty: [],
+      pending: ["sub/attention"],
+    }
+    readFileMock.mockImplementation(async (path: string) =>
+      path.endsWith("embedding-reindex.json")
+        ? JSON.stringify(storedManifest)
+        : "# Title\n\nBody.",
+    )
+    mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "vector_chunk_table_dim") return 1
+      return undefined
+    })
+
+    const count = await embedAllPages("/proj", cfg, undefined, { clearExisting: true })
+
+    expect(count).toBe(1)
+    const commands = mockInvoke.mock.calls.map((call) => call[0])
+    expect(commands).not.toContain("vector_clear_chunks")
+    const upsertedPages = mockInvoke.mock.calls
+      .filter((call) => call[0] === "vector_upsert_chunks")
+      .map((call) => (call[1] as { pageId: string }).pageId)
+    expect(upsertedPages).toEqual(["sub/attention"])
+    const firstBody = String(mockHttpFetch.mock.calls[0]?.[1]?.body ?? "")
+    expect(firstBody).toContain("embedding dimension probe")
+  })
+
+  it("surfaces the failed page count and first error while a rebuild keeps running", async () => {
+    listDirectoryMock.mockResolvedValueOnce(makeTree())
+    readFileMock.mockResolvedValue("# Title\n\nBody.")
+    mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "vector_upsert_chunks") {
+        throw new Error("Append with different schema: boom")
+      }
+      return undefined
+    })
+    const snapshots: Array<ReturnType<typeof getEmbeddingReindexState>> = []
+
+    await expect(embedAllPages("/proj", cfg, () => {
+      snapshots.push(getEmbeddingReindexState())
+    }, { clearExisting: true })).rejects.toThrow("2 of 2 pages could not be embedded")
+
+    const progressing = snapshots.filter(
+      (state) => state.kind === "running" && (state.failed ?? 0) > 0,
+    )
+    expect(progressing.length).toBeGreaterThan(0)
+    expect(progressing[0]).toMatchObject({ kind: "running", failed: 1, done: 0, total: 2 })
+    expect((progressing[0] as { message?: string }).message).toContain("Append with different schema: boom")
+    expect(progressing[progressing.length - 1]).toMatchObject({ kind: "running", failed: 2 })
   })
 
   it("does not clear the chunk table during ordinary embedAllPages runs", async () => {

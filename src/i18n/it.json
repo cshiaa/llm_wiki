@@ -663,6 +663,7 @@
         "lastErrorHeading": "Ultimo errore di embedding",
         "reindexAll": "Reindicizza tutte le pagine",
         "reindexing": "Indicizzazione {{done}}/{{total}}…",
+        "reindexingFailed": "Indicizzazione {{done}}/{{total}}, {{failed}} pagine non riuscite…",
         "reindexDone": "Indicizzate {{count}} pagine.",
         "reindexError": "Reindicizzazione non riuscita: {{message}}",
         "reindexRetryPending": "Riprova le pagine non riuscite ({{count}})",

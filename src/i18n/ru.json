@@ -663,6 +663,7 @@
         "lastErrorHeading": "Последняя ошибка эмбеддингов",
         "reindexAll": "Переиндексировать все страницы",
         "reindexing": "Индексация {{done}}/{{total}}…",
+        "reindexingFailed": "Индексация {{done}}/{{total}}, ошибок: {{failed}}…",
         "reindexDone": "Проиндексировано страниц: {{count}}.",
         "reindexError": "Не удалось переиндексировать: {{message}}",
         "reindexRetryPending": "Повторить неудавшиеся страницы ({{count}})",

@@ -278,6 +278,22 @@ async function vectorCountChunks(projectPath: string): Promise<number> {
   })
 }
 
+/**
+ * Dimension of the existing v2 chunk table's `vector` column, or null
+ * when the table doesn't exist yet (or the lookup fails). Used by the
+ * forced rebuild to detect a stale index written with another model.
+ */
+async function vectorChunkTableDim(projectPath: string): Promise<number | null> {
+  try {
+    const dim = await invoke<number | null>("vector_chunk_table_dim", {
+      projectPath: normalizePath(projectPath),
+    })
+    return typeof dim === "number" && Number.isFinite(dim) && dim > 0 ? dim : null
+  } catch {
+    return null
+  }
+}
+
 async function vectorListChunkPages(projectPath: string): Promise<string[]> {
   const result: unknown = await invoke("vector_list_chunk_pages", {
     projectPath: normalizePath(projectPath),
@@ -510,7 +526,16 @@ export async function embedPage(
 
 export type EmbeddingReindexState =
   | { kind: "idle" }
-  | { kind: "running"; projectPath: string; done: number; total: number }
+  | {
+      kind: "running"
+      projectPath: string
+      done: number
+      total: number
+      /** Pages that have failed so far in this run (still pending). */
+      failed?: number
+      /** Most recent failure description, shown while the run continues. */
+      message?: string
+    }
   | { kind: "done"; projectPath: string; count: number }
   | { kind: "error"; projectPath: string; message: string }
 
@@ -806,10 +831,47 @@ export async function embedAllPages(
       )
     }
 
-    const pendingFiles = manifest.pending
+    let pendingFiles = manifest.pending
       .map((id) => fileById.get(id))
       .filter((file): file is { id: string; path: string } => Boolean(file))
     const total = mdFiles.length
+
+    // A stale chunk table created by an embedding model with another
+    // dimension (e.g. an old 1024-dim index vs a 2048-dim model) cannot
+    // accept new vectors: LanceDB rejects every append with "Append with
+    // different schema", so all pages would fail and progress would stay
+    // at 0/N. Probe the current model's dimension and, on mismatch, drop
+    // the incompatible table and restart the checkpoint with every page
+    // pending. A matching table is left untouched so failed pages keep
+    // their previous vectors for resume.
+    if (pendingFiles.length > 0) {
+      const existingDim = await vectorChunkTableDim(pp)
+      if (existingDim !== null) {
+        const sample = await fetchEmbedding("embedding dimension probe", cfg)
+        const modelDim = sample && sample.length > 0 ? sample.length : null
+        if (modelDim !== null && modelDim !== existingDim) {
+          console.warn(
+            `[Embedding] Existing index stores ${existingDim}-dim vectors but the embedding model returns ${modelDim}-dim vectors; rebuilding the chunk table from scratch.`,
+          )
+          try {
+            await clearChunkVectorTable(pp)
+            manifest.done = []
+            manifest.empty = []
+            manifest.pending = mdFiles.map((f) => f.id)
+            pendingFiles = manifest.pending
+              .map((id) => fileById.get(id))
+              .filter((file): file is { id: string; path: string } => Boolean(file))
+            await writeEmbeddingReindexManifest(pp, manifest)
+          } catch (err) {
+            throwEmbeddingReindexError(
+              pp,
+              `Could not reset the index after an embedding dimension change (${err instanceof Error ? err.message : String(err)}). Existing index was left unchanged.`,
+            )
+          }
+        }
+      }
+    }
+
     const failures: string[] = []
     let written = 0
     let dirtyPages = 0
@@ -838,6 +900,7 @@ export async function embedAllPages(
       projectPath: pp,
       done: manifest.done.length + manifest.empty.length,
       total,
+      failed: 0,
     })
 
     await parallelForEach(pendingFiles, cfg.concurrency, async (file) => {
@@ -885,6 +948,8 @@ export async function embedAllPages(
         projectPath: pp,
         done,
         total,
+        failed: failures.length,
+        message: failures[0],
       })
       if (onProgress) onProgress(done, total)
       dirtyPages++

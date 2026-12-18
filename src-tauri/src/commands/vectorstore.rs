@@ -394,6 +394,16 @@ fn make_schema_v2(dim: i32) -> Arc<Schema> {
     ]))
 }
 
+/// Extract the embedding dimension encoded in a chunk-table schema's
+/// `vector` column. Returns None if the column is absent or not a fixed
+/// size list — in that case the normal append path reports its own error.
+fn schema_vector_dim(schema: &Schema) -> Option<i32> {
+    match schema.field_with_name("vector").ok()?.data_type() {
+        DataType::FixedSizeList(_, dim) => Some(*dim),
+        _ => None,
+    }
+}
+
 fn make_batch_v2(
     schema: Arc<Schema>,
     page_id: &str,
@@ -516,6 +526,18 @@ async fn vector_upsert_chunks_inner(
             .execute()
             .await
             .map_err(|e| format!("Open table error: {e}"))?;
+
+        let existing_schema = table
+            .schema()
+            .await
+            .map_err(|e| format!("Read table schema error: {e}"))?;
+        if let Some(existing_dim) = schema_vector_dim(existing_schema.as_ref()) {
+            if existing_dim != dim {
+                return Err(format!(
+                    "Embedding dimension mismatch: the existing index stores {existing_dim}-dim vectors, but the current embedding model returns {dim}-dim vectors. Re-index all pages to rebuild the index with the new dimension."
+                ));
+            }
+        }
 
         let data = RecordBatchIterator::new(vec![Ok(batch)], schema);
         let mut merge = table.merge_insert(&["chunk_id"]);
@@ -749,6 +771,46 @@ pub async fn vector_count_chunks(project_path: String) -> Result<usize, String> 
             .map_err(|e| format!("Count error: {e}"))?;
 
         Ok(count)
+    })
+    .await
+}
+
+/// Dimension of the `vector` column in the v2 chunk table, or None when
+/// the table does not exist yet. Lets the rebuild flow detect a stale
+/// index written with a different embedding model before it starts.
+#[tauri::command]
+pub async fn vector_chunk_table_dim(project_path: String) -> Result<Option<i32>, String> {
+    run_guarded_async("vector_chunk_table_dim", async move {
+        let lock = vectorstore_v2_lock(&project_path);
+        let _guard = lock.read().await;
+
+        let db = connect(&db_path(&project_path))
+            .execute()
+            .await
+            .map_err(|e| format!("DB connect error: {e}"))?;
+
+        let tables = db
+            .table_names()
+            .execute()
+            .await
+            .map_err(|e| format!("List tables error: {e}"))?;
+
+        if !tables.contains(&TABLE_V2.to_string()) {
+            return Ok(None);
+        }
+
+        let table = db
+            .open_table(TABLE_V2)
+            .execute()
+            .await
+            .map_err(|e| format!("Open table error: {e}"))?;
+
+        let schema = table
+            .schema()
+            .await
+            .map_err(|e| format!("Read table schema error: {e}"))?;
+
+        Ok(schema_vector_dim(schema.as_ref()))
     })
     .await
 }
@@ -1272,6 +1334,44 @@ mod tests_v2 {
         // Quote would be a SQL-injection footgun for the delete filter.
         let result = vector_upsert_chunks(pp, "bad'; DROP".into(), make_chunks("x", 1, 16)).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn chunk_table_dim_is_none_until_table_exists() {
+        let p = tmp_project();
+        let pp = p.to_string_lossy().to_string();
+        assert_eq!(vector_chunk_table_dim(pp.clone()).await.unwrap(), None);
+
+        vector_upsert_chunks(pp.clone(), "page-a".into(), make_chunks("page-a", 2, 16))
+            .await
+            .unwrap();
+        assert_eq!(vector_chunk_table_dim(pp.clone()).await.unwrap(), Some(16));
+
+        vector_clear_chunks(pp.clone()).await.unwrap();
+        assert_eq!(vector_chunk_table_dim(pp).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn v2_dimension_change_is_rejected_with_explicit_message() {
+        let p = tmp_project();
+        let pp = p.to_string_lossy().to_string();
+
+        vector_upsert_chunks(pp.clone(), "page-a".into(), make_chunks("page-a", 3, 16))
+            .await
+            .unwrap();
+
+        // A different embedding dimension cannot be merged into the
+        // existing table: reject before touching table data, and say why.
+        let err = vector_upsert_chunks(pp.clone(), "page-a".into(), make_chunks("page-a", 2, 8))
+            .await
+            .unwrap_err();
+        assert!(err.contains("dimension mismatch"), "{err}");
+        assert!(err.contains("16-dim"), "{err}");
+        assert!(err.contains("8-dim"), "{err}");
+
+        // Existing rows are untouched by the rejected write.
+        assert_eq!(vector_count_chunks(pp.clone()).await.unwrap(), 3);
+        assert_eq!(vector_chunk_table_dim(pp).await.unwrap(), Some(16));
     }
 
     #[tokio::test]
