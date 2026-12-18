@@ -28,7 +28,7 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
-    version: "0.6.16",
+    version: "0.6.15-beta.1",
     date: "2026-12-18",
     highlights: {
       en: [
